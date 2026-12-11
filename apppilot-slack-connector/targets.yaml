@@ -1,0 +1,83 @@
+# Slack connector bundle - targets.
+# 'slack-lab' runs offline (simulator). 'slack-sandbox' is a real
+# sandbox: fill in the URL/tenant, put secrets in .env (copy .env.example). Never production.
+# 'demo' is the framework's reference connector, kept for the framework tests.
+state_dir: .acf
+credentials:
+  provider: env
+policy:
+  mode: dry_run_only
+  kill_switch: false
+  protected:
+    names:
+    - super-admins
+    - site-admins
+    - org-admins
+    - jira-admins
+    - global administrator
+    - break-glass
+    patterns:
+    - admin@*
+    - admin-*
+    - svc-*
+    - '*break-glass*'
+  limits:
+    max_writes_per_hour: 20
+    max_targets_per_action: 10
+  approvals:
+    ttl_minutes: 30
+    two_person:
+    - disable_account
+  tier_overrides: {}
+targets:
+  demo:
+    connector: connectors/demo
+    settings:
+      base_url: https://demo.vendor.example
+      simulated: true
+      state_file: .acf/demo/vendor-state.json
+    auth:
+      type: none
+    scope:
+      managed_groups:
+      - AppPilot-Managed
+      - Finance-Apps
+    policy:
+      mode: live
+  slack-lab:
+    connector: connectors/slack
+    settings:
+      team_id: T0ACME
+      simulated: true
+      state_file: .acf/slack-lab/sim.json
+      sim:
+        missing_scopes: []
+    auth:
+      type: none
+    scope:
+      managed_groups:
+      - finance-team
+      - apppilot-managed
+      - oncall
+      - admins
+      account_domains:
+      - acme.example
+    policy:
+      mode: live
+  slack-sandbox:
+    connector: connectors/slack
+    settings:
+      team_id: T0CNZAMABHB
+    auth:
+      type: bearer
+      token_secret: SLACK_USER_TOKEN
+    scope:
+      managed_groups:
+      - testingslack
+      managed_accounts:
+      - U0CP3SLLNGP
+      account_domains: [gmail.com]
+    policy:
+      mode: live
+   
+      

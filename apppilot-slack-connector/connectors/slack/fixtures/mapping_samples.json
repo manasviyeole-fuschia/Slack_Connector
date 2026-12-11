@@ -1,0 +1,200 @@
+{
+ "_note": "Raw Slack Web API user and usergroup objects (scrubbed, fictional). Golden output: tests/golden/*.json",
+ "Account": [
+  {
+   "id": "UPRIYA",
+   "team_id": "T0ACME",
+   "name": "priya.shah",
+   "real_name": "Priya Shah",
+   "deleted": false,
+   "profile": {
+    "real_name": "Priya Shah",
+    "title": "",
+    "email": "Priya.Shah@acme.example"
+   },
+   "is_admin": false,
+   "is_owner": false,
+   "is_primary_owner": false,
+   "is_restricted": false,
+   "is_ultra_restricted": false,
+   "is_bot": false,
+   "is_app_user": false,
+   "updated": 1764500000,
+   "has_2fa": true
+  },
+  {
+   "id": "ULI",
+   "team_id": "T0ACME",
+   "name": "li.wei",
+   "real_name": "Li Wei",
+   "deleted": true,
+   "profile": {
+    "real_name": "Li Wei",
+    "title": "",
+    "email": "li.wei@acme.example"
+   },
+   "is_admin": false,
+   "is_owner": false,
+   "is_primary_owner": false,
+   "is_restricted": false,
+   "is_ultra_restricted": false,
+   "is_bot": false,
+   "is_app_user": false,
+   "updated": 1764500000,
+   "has_2fa": true
+  },
+  {
+   "id": "UINV",
+   "team_id": "T0ACME",
+   "name": "new.joiner",
+   "real_name": "",
+   "deleted": false,
+   "profile": {
+    "real_name": "",
+    "title": "",
+    "email": "new.joiner@acme.example"
+   },
+   "is_admin": false,
+   "is_owner": false,
+   "is_primary_owner": false,
+   "is_restricted": false,
+   "is_ultra_restricted": false,
+   "is_bot": false,
+   "is_app_user": false,
+   "updated": 1764500000,
+   "has_2fa": true,
+   "is_invited_user": true
+  },
+  {
+   "id": "UGUEST",
+   "team_id": "T0ACME",
+   "name": "contractor",
+   "real_name": "Casey Contractor",
+   "deleted": false,
+   "profile": {
+    "real_name": "Casey Contractor",
+    "title": "",
+    "email": "casey@acme.example"
+   },
+   "is_admin": false,
+   "is_owner": false,
+   "is_primary_owner": false,
+   "is_restricted": true,
+   "is_ultra_restricted": false,
+   "is_bot": false,
+   "is_app_user": false,
+   "updated": 1764500000,
+   "has_2fa": true
+  },
+  {
+   "id": "USINGLE",
+   "team_id": "T0ACME",
+   "name": "auditor",
+   "real_name": "Single Channel Auditor",
+   "deleted": false,
+   "profile": {
+    "real_name": "Single Channel Auditor",
+    "title": "",
+    "email": "auditor@audit-firm.example"
+   },
+   "is_admin": false,
+   "is_owner": false,
+   "is_primary_owner": false,
+   "is_restricted": false,
+   "is_ultra_restricted": true,
+   "is_bot": false,
+   "is_app_user": false,
+   "updated": 1764500000,
+   "has_2fa": true
+  },
+  {
+   "id": "UEXT",
+   "team_id": "T0PARTNER",
+   "name": "partner.dev",
+   "real_name": "Partner Dev",
+   "deleted": false,
+   "profile": {
+    "real_name": "Partner Dev",
+    "title": "",
+    "email": "dev@partner.example"
+   },
+   "is_admin": false,
+   "is_owner": false,
+   "is_primary_owner": false,
+   "is_restricted": false,
+   "is_ultra_restricted": false,
+   "is_bot": false,
+   "is_app_user": false,
+   "updated": 1764500000,
+   "has_2fa": true
+  },
+  {
+   "id": "UBOT",
+   "team_id": "T0ACME",
+   "name": "jira-bot",
+   "real_name": "Jira Cloud",
+   "deleted": false,
+   "profile": {
+    "real_name": "Jira Cloud",
+    "title": ""
+   },
+   "is_admin": false,
+   "is_owner": false,
+   "is_primary_owner": false,
+   "is_restricted": false,
+   "is_ultra_restricted": false,
+   "is_bot": true,
+   "is_app_user": false,
+   "updated": 1764500000,
+   "has_2fa": false
+  },
+  {
+   "id": "USLACKBOT",
+   "team_id": "T0ACME",
+   "name": "slackbot",
+   "real_name": "Slackbot",
+   "deleted": false,
+   "profile": {
+    "real_name": "Slackbot",
+    "title": ""
+   },
+   "is_admin": false,
+   "is_owner": false,
+   "is_primary_owner": false,
+   "is_restricted": false,
+   "is_ultra_restricted": false,
+   "is_bot": false,
+   "is_app_user": false,
+   "updated": 1764500000,
+   "has_2fa": false
+  }
+ ],
+ "Group": [
+  {
+   "id": "SFIN",
+   "handle": "finance-team",
+   "name": "Finance Team",
+   "description": "Finance people",
+   "users": [
+    "UPRIYA",
+    "ULI"
+   ],
+   "date_delete": 0,
+   "auto_type": null,
+   "is_usergroup": true
+  },
+  {
+   "id": "SADM",
+   "handle": "admins",
+   "name": "Admins",
+   "description": "Workspace admins (Slack-managed)",
+   "users": [
+    "UADMIN",
+    "UOWNER"
+   ],
+   "date_delete": 0,
+   "auto_type": "admin",
+   "is_usergroup": true
+  }
+ ]
+}

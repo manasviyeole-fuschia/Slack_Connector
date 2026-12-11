@@ -1,0 +1,8 @@
+.env
+.acf/
+__pycache__/
+*.pyc
+.venv/
+.coverage
+dist/
+*.egg-info/

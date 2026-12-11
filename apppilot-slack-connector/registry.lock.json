@@ -1,0 +1,22 @@
+{
+  "demo": {
+    "capabilities": 9,
+    "family": "generic",
+    "folder": "connectors\\demo",
+    "name": "Demo SaaS (offline)",
+    "phase": "poc",
+    "sha256": "8b88d99dddba9c9044e2f03a6b7b340ad206a87d167ffc96e089d0b37eda8fa7",
+    "sources": 0,
+    "version": "1.0.0"
+  },
+  "slack": {
+    "capabilities": 10,
+    "family": "rest",
+    "folder": "connectors\\slack",
+    "name": "Slack",
+    "phase": "poc",
+    "sha256": "dda9e07ccfb2207622f0128fbbd90d486ce0f4ba2b00eb2ddc6f141894ee7673",
+    "sources": 1,
+    "version": "0.1.0"
+  }
+}

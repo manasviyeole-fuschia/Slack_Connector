@@ -1,0 +1,90 @@
+[
+  {
+    "department": null,
+    "display_name": "Priya Shah",
+    "email": "priya.shah@acme.example",
+    "id": "slack:lab:UPRIYA",
+    "kind": "human",
+    "last_login": null,
+    "status": "active",
+    "type": "Account",
+    "username": "priya.shah"
+  },
+  {
+    "department": null,
+    "display_name": "Li Wei",
+    "email": "li.wei@acme.example",
+    "id": "slack:lab:ULI",
+    "kind": "human",
+    "last_login": null,
+    "status": "disabled",
+    "type": "Account",
+    "username": "li.wei"
+  },
+  {
+    "department": null,
+    "display_name": "new.joiner",
+    "email": "new.joiner@acme.example",
+    "id": "slack:lab:UINV",
+    "kind": "human",
+    "last_login": null,
+    "status": "pending",
+    "type": "Account",
+    "username": "new.joiner"
+  },
+  {
+    "department": null,
+    "display_name": "Casey Contractor",
+    "email": "casey@acme.example",
+    "id": "slack:lab:UGUEST",
+    "kind": "guest",
+    "last_login": null,
+    "status": "active",
+    "type": "Account",
+    "username": "contractor"
+  },
+  {
+    "department": null,
+    "display_name": "Single Channel Auditor",
+    "email": "auditor@audit-firm.example",
+    "id": "slack:lab:USINGLE",
+    "kind": "guest",
+    "last_login": null,
+    "status": "active",
+    "type": "Account",
+    "username": "auditor"
+  },
+  {
+    "department": null,
+    "display_name": "Partner Dev",
+    "email": "dev@partner.example",
+    "id": "slack:lab:UEXT",
+    "kind": "guest",
+    "last_login": null,
+    "status": "active",
+    "type": "Account",
+    "username": "partner.dev"
+  },
+  {
+    "department": null,
+    "display_name": "Jira Cloud",
+    "email": null,
+    "id": "slack:lab:UBOT",
+    "kind": "service",
+    "last_login": null,
+    "status": "active",
+    "type": "Account",
+    "username": "jira-bot"
+  },
+  {
+    "department": null,
+    "display_name": "Slackbot",
+    "email": null,
+    "id": "slack:lab:USLACKBOT",
+    "kind": "service",
+    "last_login": null,
+    "status": "active",
+    "type": "Account",
+    "username": "slackbot"
+  }
+]

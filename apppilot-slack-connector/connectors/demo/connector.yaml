@@ -1,0 +1,122 @@
+# Reference connector. Runs fully offline against fake_vendor.py.
+# Copy its shape for any identity-style SaaS (Okta, Slack SCIM, Saviynt, ...).
+id: demo
+name: Demo SaaS (offline)
+version: 1.0.0
+family: generic
+phase: poc
+auth: [none]
+
+settings:
+  base_url: {required: true, description: "https URL of the vendor API"}
+  simulated: {required: false, description: "true = use the built-in fake vendor"}
+  state_file: {required: false, description: "where the fake vendor keeps its data"}
+
+scope:
+  managed_groups:
+    description: >
+      Groups App Pilot may change. Accounts are in scope only if they are
+      members of one of these groups.
+
+capabilities:
+  list_accounts:
+    kind: read
+    tier: read
+    returns: Account
+    description: >
+      List accounts, optionally filtered by the start of their login or part of their
+      name. Use to find who exists before acting on someone.
+    inputs:
+      query: {type: string, max_length: 100, description: "login prefix or part of the name"}
+    permissions: ["users:read"]
+
+  get_account:
+    kind: read
+    tier: read
+    returns: Account
+    description: >
+      Get one account by its login (email) or vendor id, including status. Use first when
+      a ticket names a person.
+    inputs:
+      account: {type: string, required: true, max_length: 254, pattern: "[A-Za-z0-9._@+-]+"}
+    permissions: ["users:read"]
+
+  list_groups:
+    kind: read
+    tier: read
+    returns: Group
+    description: >
+      List all groups and whether App Pilot is allowed to change each one (managed scope).
+    permissions: ["groups:read"]
+
+  list_group_members:
+    kind: read
+    tier: read
+    returns: Account
+    description: >
+      List the accounts in one group, by group name or id. Use to check access before
+      adding or removing someone.
+    inputs:
+      group: {type: string, required: true, max_length: 120}
+    permissions: ["groups:read"]
+
+  get_events:
+    kind: read
+    tier: read
+    returns: Event
+    description: >
+      Recent sign-in and change events, newest first, as canonical events with normalised
+      failure reasons. Use to investigate "user can't log in".
+    inputs:
+      account: {type: string, max_length: 254, pattern: "[A-Za-z0-9._@+-]+"}
+      limit: {type: integer, minimum: 1, maximum: 200}
+    permissions: ["logs:read"]
+
+  add_to_group:
+    kind: write
+    tier: operator
+    reversible: true
+    description: >
+      Add an account to a group. Only managed groups, only accounts already in managed
+      scope. Does not create accounts or groups.
+    inputs:
+      account: {type: string, required: true, max_length: 254, pattern: "[A-Za-z0-9._@+-]+"}
+      group: {type: string, required: true, max_length: 120}
+    permissions: ["groups:manage"]
+
+  remove_from_group:
+    kind: write
+    tier: approval
+    reversible: true
+    description: >
+      Remove an account from a group. Needs approval because it can cut off access.
+      Only managed groups.
+    inputs:
+      account: {type: string, required: true, max_length: 254, pattern: "[A-Za-z0-9._@+-]+"}
+      group: {type: string, required: true, max_length: 120}
+    permissions: ["groups:manage"]
+
+  disable_account:
+    kind: write
+    tier: approval
+    reversible: true
+    description: >
+      Deactivate an account so it can no longer sign in (offboarding or suspected
+      compromise). Needs approval. Rollback re-activates it.
+    inputs:
+      account: {type: string, required: true, max_length: 254, pattern: "[A-Za-z0-9._@+-]+"}
+    permissions: ["users:manage"]
+
+  bulk_add_to_group:
+    kind: write
+    tier: operator
+    reversible: true
+    async: true
+    timeout_s: 600
+    description: >
+      Add several accounts (comma-separated logins) to one managed group as a single vendor
+      job that runs in the background. Returns a job id; poll it until done.
+    inputs:
+      group: {type: string, required: true, max_length: 120}
+      accounts: {type: string, required: true, max_length: 2000, pattern: "[A-Za-z0-9._@+-]+(,[A-Za-z0-9._@+-]+)*"}
+    permissions: ["groups:manage"]

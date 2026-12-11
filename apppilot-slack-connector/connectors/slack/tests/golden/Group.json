@@ -1,0 +1,18 @@
+[
+  {
+    "description": "Finance people",
+    "id": "slack:lab:SFIN",
+    "kind": null,
+    "membership_source": "direct",
+    "name": "finance-team",
+    "type": "Group"
+  },
+  {
+    "description": "Workspace admins (Slack-managed)",
+    "id": "slack:lab:SADM",
+    "kind": null,
+    "membership_source": "rule",
+    "name": "admins",
+    "type": "Group"
+  }
+]

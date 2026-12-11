@@ -1,0 +1,14 @@
+# Slack (Web API user and usergroup objects) -> App Pilot canonical model. Reviewed via tests/golden/*.json.
+Account:
+  id:           {from: id, required: true}
+  username:     {from: name, transform: lower}                       # the legacy @handle
+  email:        {from: profile.email, transform: lower}              # needs users:read.email; bots have none
+  display_name: {from: [profile.real_name, real_name, name]}
+  status:       {from: deleted, transform: slack_status}             # deleted=true is a deactivated account
+  kind:         {from: id, transform: slack_kind}                    # bots/apps, guests, Slack Connect
+
+Group:                                                                # a Slack user group (@handle)
+  id:                {from: id, required: true}
+  name:              {from: [handle, name], required: true}
+  description:       {from: description}
+  membership_source: {from: id, transform: slack_group_source}        # auto_type admins/owners -> 'rule' (Slack-managed)

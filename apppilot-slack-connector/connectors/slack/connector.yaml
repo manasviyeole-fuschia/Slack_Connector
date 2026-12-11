@@ -1,0 +1,140 @@
+# Slack: Web API (users, user groups) + SCIM v2 (deactivate / reactivate).
+# POC / laptop: settings.simulated: true -> sim.py + seed/lab.json (no Slack workspace needed).
+# Sandbox:      a Slack developer sandbox or test workspace on Business+ / Enterprise Grid
+#               (user groups need a paid plan; SCIM needs Business+ or Grid).
+# Token:        ONE user token (xoxp-) from an app installed by a workspace/org owner or admin, with
+#               users:read, users:read.email, usergroups:read, usergroups:write and admin (for SCIM).
+#               Bot tokens cannot hold the admin scope. Treat this token as a privileged credential.
+id: slack
+name: Slack
+version: 0.1.0
+family: rest
+phase: poc
+auth: [bearer_user_token]
+
+settings:
+  team_id: {required: false, description: "Workspace id (T...). People from any other team are treated as guests (Slack Connect)"}
+  simulated: {required: false, description: "true = offline simulator (POC/demo only)"}
+  state_file: {required: false, description: "Simulator: where its state is saved"}
+
+scope:
+  managed_groups: {description: "User group handles App Pilot may change, e.g. finance-team"}
+  account_domains: {description: "Email domains of accounts App Pilot may (de)activate or remove from groups"}
+
+capabilities:
+  list_accounts:
+    kind: read
+    tier: read
+    returns: Account
+    description: >
+      List Slack members: people, guests, bots and deactivated accounts, with status and kind.
+      Set include_deactivated false to see only active accounts.
+    inputs:
+      include_deactivated: {type: boolean}
+      limit: {type: integer, minimum: 1, maximum: 400000}
+    permissions: ["users:read", "users:read.email (for email addresses)"]
+
+  get_account:
+    kind: read
+    tier: read
+    returns: Account
+    description: >
+      Get one Slack member by email or user id (U...), with admin/owner flags and 2FA status.
+      Use first when a ticket names a person.
+    inputs:
+      account: {type: string, required: true, max_length: 254, pattern: "[A-Za-z0-9._@+'-]+"}
+    permissions: ["users:read", "users:read.email"]
+
+  list_privileged_accounts:
+    kind: read
+    tier: read
+    returns: Account
+    description: >
+      List active workspace admins, owners and the primary owner, with whether each has 2FA.
+      Use for privileged-access reviews.
+    permissions: ["users:read", "users:read.email"]
+
+  list_groups:
+    kind: read
+    tier: read
+    returns: Group
+    description: >
+      List Slack user groups (@handles) with member counts, whether disabled, whether Slack
+      manages them, and whether each is in App Pilot's managed scope.
+    permissions: ["usergroups:read"]
+
+  list_group_members:
+    kind: read
+    tier: read
+    returns: Account
+    description: >
+      List the members of one Slack user group, by handle or name. Use before adding or
+      removing someone to confirm current access.
+    inputs:
+      group: {type: string, required: true, max_length: 80, pattern: "@?[A-Za-z0-9._ -]+"}
+    permissions: ["usergroups:read", "users:read"]
+
+  list_account_groups:
+    kind: read
+    tier: read
+    returns: Group
+    description: >
+      List every Slack user group one person belongs to, marking the managed ones. Use for
+      access reviews and leaver checks.
+    inputs:
+      account: {type: string, required: true, max_length: 254, pattern: "[A-Za-z0-9._@+'-]+"}
+    permissions: ["usergroups:read", "users:read"]
+
+  add_to_group:
+    kind: write
+    tier: operator
+    reversible: true
+    description: >
+      Add an active person to a managed Slack user group. Slack replaces the whole member list,
+      so the connector re-reads it just before writing and checks the result afterwards.
+    inputs:
+      account: {type: string, required: true, max_length: 254, pattern: "[A-Za-z0-9._@+'-]+"}
+      group: {type: string, required: true, max_length: 80, pattern: "@?[A-Za-z0-9._ -]+"}
+    permissions: ["usergroups:write"]
+
+  remove_from_group:
+    kind: write
+    tier: approval
+    reversible: true
+    description: >
+      Remove a person from a managed Slack user group. Needs approval. Refused if they are the
+      last member, because Slack cannot empty a user group this way.
+    inputs:
+      account: {type: string, required: true, max_length: 254, pattern: "[A-Za-z0-9._@+'-]+"}
+      group: {type: string, required: true, max_length: 80, pattern: "@?[A-Za-z0-9._ -]+"}
+    permissions: ["usergroups:write"]
+
+  deactivate_account:
+    kind: write
+    tier: approval
+    reversible: true
+    description: >
+      Deactivate a Slack account (leaver): signs them out everywhere and frees the seat; messages
+      and files are kept. Uses SCIM. Admins and owners are refused. Rollback reactivates.
+    inputs:
+      account: {type: string, required: true, max_length: 254, pattern: "[A-Za-z0-9._@+'-]+"}
+    permissions: ["admin (SCIM; Business+ or Enterprise Grid)"]
+
+  reactivate_account:
+    kind: write
+    tier: approval
+    reversible: true
+    description: >
+      Reactivate a deactivated Slack account, e.g. a leaver deactivated by mistake or a
+      returning employee. Uses SCIM. Rollback deactivates again.
+    inputs:
+      account: {type: string, required: true, max_length: 254, pattern: "[A-Za-z0-9._@+'-]+"}
+    permissions: ["admin (SCIM; Business+ or Enterprise Grid)"]
+
+sources:
+  account_changes:
+    description: >
+      Members whose profile or status changed since the last poll (users.list 'updated'),
+      including deactivations. First poll starts from now.
+    returns: Event
+    permissions: ["users:read"]

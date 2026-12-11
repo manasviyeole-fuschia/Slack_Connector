@@ -1,0 +1,29 @@
+name: connector-ci
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install -e ".[dev]"
+      - name: Lint
+        run: ruff check acf connectors tests poc
+      - name: Security scan (code)
+        run: bandit -q -r acf connectors -x '*/tests/*'
+      - name: Dependency audit
+        run: pip-audit
+      - name: Tests + coverage gate
+        run: pytest --cov=acf --cov=connectors --cov-fail-under=85
+      - name: Registry matches reviewed connectors
+        run: acf registry verify
+      - name: Conformance for every connector
+        run: for d in connectors/*/; do acf validate "$d" || exit 1; done
+      - name: Offline POC demos (Jira, Confluence, ServiceNow, Intune)
+        run: python poc/run_poc.py all
+      - name: Secret scan
+        uses: gitleaks/gitleaks-action@v2
+        env: {GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}"}

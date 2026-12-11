@@ -1,0 +1,3 @@
+# Framework changes go through the main repo; connector changes need its owner + one reviewer.
+/acf/                  @apppilot/connector-framework-owners
+/connectors/slack/     @apppilot/connector-slack-owner

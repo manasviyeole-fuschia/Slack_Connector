@@ -1397,6 +1397,16 @@ export function ConnectorOverviewPage() {
                   Max writes per hour
                 </div>
                 <div>{ov.rate_budget.max_writes_per_hour}</div>
+                <div style={{ color: "var(--text-muted)" }}>
+                  Slack approvals
+                </div>
+                <div>
+                  {!ov.slack_approvals?.enabled
+                    ? "Off"
+                    : ov.slack_approvals.interactive
+                      ? "Buttons live"
+                      : "Notifications only"}
+                </div>
               </div>
             </div>
           )}
@@ -1525,6 +1535,7 @@ export function ConnectorOverviewPage() {
               capability={runModalCap}
               target={currentTarget}
               me={meData}
+              slackApprovals={ov.slack_approvals}
               onClose={() => setRunModalCap(null)}
               onCompleted={() => {
                 loadOverviewAndOps();

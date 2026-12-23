@@ -14,6 +14,7 @@ import {
   approvals as fetchApprovalsApi,
   approve as postApproveApi,
   capabilities as fetchCapabilitiesApi,
+  denyApproval as postDenyApi,
   executeApproval as postExecuteApi,
   formatLocalDateTime,
   run as postRunApi,
@@ -57,6 +58,10 @@ export function ApprovalsPage() {
   const [actionBanner, setActionBanner] = useState<string | null>(null);
   const [actionError, setActionError] = useState<unknown>(null);
   const [runResult, setRunResult] = useState<RunResponse | null>(null);
+  const [denyTarget, setDenyTarget] = useState<{
+    id: string;
+    req: ApprovalRequest;
+  } | null>(null);
 
   // Open-mode fallback only (when server runs without keys and returns a non-null token)
   const [openApproveTarget, setOpenApproveTarget] = useState<{
@@ -209,6 +214,27 @@ export function ApprovalsPage() {
       await loadData();
       refreshAll();
     } catch (err) {
+      setActionError(err);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleConfirmDeny = async () => {
+    if (!denyTarget) return;
+    const { id } = denyTarget;
+    setBusyId(id);
+    setActionError(null);
+    setActionBanner(null);
+    setRunResult(null);
+    try {
+      await postDenyApi(id, { target: activeTarget || undefined });
+      setDenyTarget(null);
+      setActionBanner("Denied. Nothing was changed.");
+      await loadData();
+      refreshAll();
+    } catch (err) {
+      setDenyTarget(null);
       setActionError(err);
     } finally {
       setBusyId(null);
@@ -638,28 +664,76 @@ export function ApprovalsPage() {
                           {formatLocalDateTime(req.created)}
                         </td>
                         <td style={{ whiteSpace: "nowrap" }}>
-                          {req.state === "approved" ? (
-                            <span className="badge badge-green">Approved</span>
-                          ) : (
-                            <span className="badge badge-amber">
-                              Waiting for owner
-                            </span>
-                          )}
+                          <div
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: "6px",
+                              flexWrap: "wrap",
+                            }}
+                          >
+                            {req.state === "approved" ? (
+                              <span className="badge badge-green">Approved</span>
+                            ) : req.state === "denied" ? (
+                              <span className="badge badge-red">Denied</span>
+                            ) : (
+                              <span className="badge badge-amber">
+                                Waiting for owner
+                              </span>
+                            )}
+                            {req.slack?.enabled &&
+                              (req.slack.error ? (
+                                <span
+                                  className="badge badge-amber"
+                                  title={req.slack.error}
+                                >
+                                  Slack error
+                                </span>
+                              ) : req.slack.notified ? (
+                                <span className="badge badge-green">
+                                  Sent to Slack
+                                </span>
+                              ) : null)}
+                          </div>
                         </td>
                         <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
                           {canApproveRow ? (
-                            <button
-                              type="button"
-                              className="btn-primary"
-                              style={{ height: "30px", padding: "0 10px", fontSize: "12px" }}
-                              disabled={busyId === id}
-                              onClick={() => handleApproveDirect(id, req)}
+                            <div
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: "6px",
+                              }}
                             >
-                              <ShieldCheck size={14} />
-                              <span>
-                                {busyId === id ? "Approving…" : "Approve"}
-                              </span>
-                            </button>
+                              <button
+                                type="button"
+                                className="btn-primary"
+                                style={{ height: "30px", padding: "0 10px", fontSize: "12px" }}
+                                disabled={busyId === id}
+                                onClick={() => handleApproveDirect(id, req)}
+                              >
+                                <ShieldCheck size={14} />
+                                <span>
+                                  {busyId === id ? "Approving…" : "Approve"}
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                style={{
+                                  height: "30px",
+                                  padding: "0 10px",
+                                  fontSize: "12px",
+                                  color: "var(--badge-red-text)",
+                                  borderColor: "var(--border-pause)",
+                                }}
+                                disabled={busyId === id}
+                                onClick={() => setDenyTarget({ id, req })}
+                              >
+                                <X size={14} />
+                                <span>Deny</span>
+                              </button>
+                            </div>
                           ) : canRunNow ? (
                             <button
                               type="button"
@@ -735,6 +809,98 @@ export function ApprovalsPage() {
                 )}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+
+      {/* Deny confirmation dialog */}
+      {denyTarget && (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            backgroundColor: "rgba(17, 24, 39, 0.45)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: "16px",
+            zIndex: 50,
+          }}
+          onClick={() => setDenyTarget(null)}
+        >
+          <div
+            className="card"
+            style={{ width: "100%", maxWidth: "420px", padding: "24px" }}
+            onClick={(e) => e.stopPropagation()}
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="deny-dialog-title"
+          >
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                marginBottom: "10px",
+              }}
+            >
+              <h2
+                id="deny-dialog-title"
+                style={{ margin: 0, fontSize: "16px", fontWeight: 600 }}
+              >
+                Deny request
+              </h2>
+              <button
+                type="button"
+                onClick={() => setDenyTarget(null)}
+                aria-label="Close"
+                style={{
+                  border: "none",
+                  background: "transparent",
+                  color: "var(--text-muted)",
+                  cursor: "pointer",
+                }}
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <p
+              style={{
+                margin: "0 0 16px 0",
+                fontSize: "13px",
+                color: "var(--text-secondary)",
+                lineHeight: 1.5,
+              }}
+            >
+              Deny <code className="font-mono-code">{denyTarget.id}</code> (
+              {denyTarget.req.summary}) requested by{" "}
+              <strong>{denyTarget.req.requester}</strong>? Nothing will be
+              changed.
+            </p>
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "flex-end",
+                gap: "8px",
+              }}
+            >
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => setDenyTarget(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                style={{ backgroundColor: "#dc2626" }}
+                disabled={busyId === denyTarget.id}
+                onClick={handleConfirmDeny}
+              >
+                {busyId === denyTarget.id ? "Denying…" : "Confirm deny"}
+              </button>
+            </div>
           </div>
         </div>
       )}

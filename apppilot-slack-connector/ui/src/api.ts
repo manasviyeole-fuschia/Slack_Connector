@@ -62,6 +62,15 @@ export interface GrantsInfo {
   granted_count?: number | null;
 }
 
+export interface SlackApprovalsStatus {
+  enabled: boolean;
+  interactive?: boolean;
+  buttons_configured?: boolean;
+  notifies_lab?: boolean;
+  owner_display_name?: string | null;
+  owner_name?: string | null;
+}
+
 export interface OverviewResponse {
   target: string;
   backend: BackendKind;
@@ -103,6 +112,7 @@ export interface OverviewResponse {
   };
   paused: boolean;
   pending_approvals: number;
+  slack_approvals?: SlackApprovalsStatus;
 }
 
 export interface MatrixTargetRow {
@@ -169,6 +179,12 @@ export interface Operation {
   created: string;
 }
 
+export interface SlackNotificationInfo {
+  enabled: boolean;
+  notified?: boolean;
+  error?: string | null;
+}
+
 export interface ApprovalRequest {
   capability: string;
   summary: string;
@@ -176,13 +192,20 @@ export interface ApprovalRequest {
   created: number;
   approvers: string[];
   used: boolean;
-  state: "waiting" | "approved";
+  state: "waiting" | "approved" | "denied";
   inputs: Record<string, unknown> | null;
+  slack?: SlackNotificationInfo;
 }
 
 export interface ApproveResponse {
   complete: boolean;
   token: string | null;
+  requester: string | null;
+  message: string;
+}
+
+export interface DenyResponse {
+  denied: boolean;
   requester: string | null;
   message: string;
 }
@@ -447,6 +470,22 @@ export function approve(
   if (target) payload.target = target;
   return requestJson<ApproveResponse>(
     withTargetQuery(`/approvals/${encodeURIComponent(requestId)}/approve`, target),
+    {
+      method: "POST",
+      body: payload,
+    }
+  );
+}
+
+export function denyApproval(
+  requestId: string,
+  body?: { target?: string }
+): Promise<DenyResponse> {
+  const target = body?.target ?? activeTarget;
+  const payload: Record<string, unknown> = {};
+  if (target) payload.target = target;
+  return requestJson<DenyResponse>(
+    withTargetQuery(`/approvals/${encodeURIComponent(requestId)}/deny`, target),
     {
       method: "POST",
       body: payload,

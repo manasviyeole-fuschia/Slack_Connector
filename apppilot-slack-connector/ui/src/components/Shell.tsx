@@ -20,7 +20,6 @@ import {
   GitBranch,
   HelpCircle,
   Layers,
-  LayoutGrid,
   List,
   Lock,
   LogOut,
@@ -778,26 +777,6 @@ export function Shell() {
                 <span>Sign out</span>
               </button>
             )}
-
-            <span
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "6px",
-                height: "30px",
-                padding: "0 10px",
-                borderRadius: "var(--radius-sm)",
-                backgroundColor: "var(--color-primary)",
-                color: "#ffffff",
-                fontSize: "12px",
-                fontWeight: 700,
-                letterSpacing: "-0.01em",
-              }}
-              title={BRANDING.subtitle || BRANDING.name}
-            >
-              <LayoutGrid size={13} />
-              <span>{BRANDING.name}</span>
-            </span>
           </div>
         </header>
 

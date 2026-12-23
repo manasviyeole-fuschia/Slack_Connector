@@ -40,6 +40,10 @@ Send the key as the header "X-API-Key". The server decides who you are from the 
 neither key set the API is open (development only) and the caller supplies the names.
 
     POST /api/approvals/<id>/execute      run an approved request (requester only)
+    POST /api/approvals/<id>/deny         deny a request (owner only); recorded in the audit log
+
+Slack approvals (optional, see api/slack_bridge.py): requests are posted to the owner in Slack with
+Approve / Deny buttons; clicks are trusted because Slack authenticates the clicker.
 """
 from __future__ import annotations
 
@@ -56,6 +60,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import yaml
+from slack_bridge import SlackBridge  # api/ is on sys.path when run as: python api/server.py
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -115,6 +120,7 @@ class Api:
         self.target = target
         self.config = Path(config).resolve()
         self.loaded_mtime = self.config.stat().st_mtime
+        self.bridge = None                     # SlackBridge, attached by the Registry (optional)
         self._requests: dict[str, dict] = {}   # approval id -> {capability, inputs, requester} (memory only)
         self._tokens: dict[str, str] = {}      # approval id -> single-use token, kept server side
         self.session = open_target(config, target)
@@ -122,8 +128,9 @@ class Api:
 
     # ------------------------------------------------------------------ helpers
     def _tier_of(self, capability: str) -> str:
+        """The tier that actually applies: the manifest's, unless targets.yaml made it stricter."""
         spec = self.manifest.capabilities.get(capability)
-        return spec.tier if spec else "unknown"
+        return self.session.policy.effective_tier(spec) if spec else "unknown"
 
     TERMINAL = {"read", "write_applied", "write_failed", "read_failed", "denied", "rejected", "rolled_back"}
 
@@ -200,9 +207,9 @@ class Api:
                 "name": spec.name,
                 "description": " ".join(spec.description.split()),
                 "kind": spec.kind,
-                "tier": spec.tier,
-                "risk": RISK_FROM_TIER.get(spec.tier, "high"),
-                "approval_required": spec.tier == "approval",
+                "tier": self._tier_of(spec.name),
+                "risk": RISK_FROM_TIER.get(self._tier_of(spec.name), "high"),
+                "approval_required": self._tier_of(spec.name) == "approval",
                 "reversible": spec.reversible,
                 "permissions": spec.permissions,
                 "inputs": {n: {**i.json_schema(), "required": i.required} for n, i in spec.inputs.items()},
@@ -222,14 +229,23 @@ class Api:
             self._requests[out["approval_request"]] = {
                 "capability": cap, "inputs": body.get("inputs") or {},
                 "requester": str(body.get("requester") or "ui.user")}
+            if self.bridge:
+                self.bridge.on_request(self, out["approval_request"], str(body.get("requester") or "ui.user"),
+                                       cap, (out.get("plan") or {}).get("summary") or cap)
         return out
 
+    def _denied_ids(self) -> set[str]:
+        """Denials live in the audit log, so they survive a restart."""
+        return {e["request_id"] for e in self.session.audit.entries()
+                if e.get("event") == "rejected" and e.get("request_id")}
+
     def approvals_view(self) -> dict:
-        view = {}
+        view, denied = {}, self._denied_ids()
         for rid, rec in self.session.approvals.pending().items():
             req = self._requests.get(rid)
-            view[rid] = {**rec, "state": "approved" if rid in self._tokens else "waiting",
-                         "inputs": req["inputs"] if req else None}
+            state = "denied" if rid in denied else ("approved" if rid in self._tokens else "waiting")
+            view[rid] = {**rec, "state": state, "inputs": req["inputs"] if req else None,
+                         "slack": self.bridge.info(self.target, rid) if self.bridge else {"enabled": False}}
         return view
 
     def execute(self, request_id: str, caller: str) -> dict:
@@ -247,22 +263,44 @@ class Api:
         self._requests.pop(request_id, None)
         res = self.session.executor.run(req["capability"], req["inputs"], requester=caller,
                                         apply=True, approval_token=token, limit=100)
-        return res.to_dict()
+        out = res.to_dict()
+        if self.bridge:
+            self.bridge.on_executed(self, request_id, out.get("status", ""), out.get("message", ""))
+        return out
 
     def approve(self, request_id: str, body: dict, reveal_token: bool = True) -> dict:
         approver = str(body.get("approver") or "").strip()
         if not approver:
             raise ACFError("approver is required", "invalid_input")
+        if request_id in self._denied_ids():
+            raise ACFError("this request was denied", "invalid_input")
         token = self.session.approvals.approve(request_id, approver, mfa=bool(body.get("mfa")))
         self.session.audit.write("approved", connector=self.manifest.id,
                                  request_id=request_id, approver=approver)
         if token:
             self._tokens[request_id] = token
         who = (self._requests.get(request_id) or {}).get("requester")
+        if token and self.bridge:
+            self.bridge.on_decision(self, request_id, "approved", approver, who)
         message = ("approved" + (f"; {who} can now run it" if who else "")) if token \
             else "recorded; another approver is still needed"
         return {"complete": token is not None, "token": token if reveal_token else None,
                 "requester": who, "message": message}
+
+    def deny(self, request_id: str, by: str) -> dict:
+        """The framework has no 'deny'; we record it in the audit log and refuse to approve it afterwards."""
+        pending = self.session.approvals.pending()
+        if request_id not in pending:
+            raise ACFError("unknown or expired approval request", "not_found")
+        if request_id in self._denied_ids():
+            raise ACFError("this request was already denied", "invalid_input")
+        req = self._requests.pop(request_id, None)
+        self._tokens.pop(request_id, None)
+        self.session.audit.write("rejected", connector=self.manifest.id, request_id=request_id, approver=by,
+                                 capability=(req or {}).get("capability") or pending[request_id].get("capability"))
+        if self.bridge:
+            self.bridge.on_decision(self, request_id, "denied", by, (req or {}).get("requester"))
+        return {"denied": True, "requester": (req or {}).get("requester"), "message": "denied; nothing was changed"}
 
     # ---- grants / overview / pause -------------------------------------------------
     def required_scopes(self) -> list[str]:
@@ -332,6 +370,7 @@ class Api:
             "pending_approvals": len(self.session.approvals.pending()),
             "scope": {k: list(v) if isinstance(v, (list, tuple)) else v for k, v in (c.scope or {}).items()},
             "config_file": str(self.config),
+            "slack_approvals": self.bridge.public_status() if self.bridge else {"enabled": False},
         }
 
     def pause(self, paused: bool) -> dict:
@@ -356,6 +395,7 @@ class Registry:
         if default not in self.targets:
             raise ACFError(f"target '{default}' is not a Slack target in {config.name}", "invalid_input")
         self._apis: dict[str, Api] = {}
+        self.bridge = None
 
     def _read_targets(self) -> dict:
         cfg = yaml.safe_load(self.config.read_text(encoding="utf-8")) or {}
@@ -372,13 +412,14 @@ class Registry:
             # targets.yaml was edited while the server ran: reopen so the new scope and policy apply,
             # keeping in-flight approvals and the pause switch.
             fresh = Api(self.config, name)
-            fresh._requests, fresh._tokens = old._requests, old._tokens
+            fresh._requests, fresh._tokens, fresh.bridge = old._requests, old._tokens, self.bridge
             fresh.session.policy.kill_switch = old.session.policy.kill_switch
             self._apis[name] = fresh
             self.targets = self._read_targets()
             print(f"reloaded {self.config.name} for target {name}", file=sys.stderr)
         elif old is None:
             self._apis[name] = Api(self.config, name)
+            self._apis[name].bridge = self.bridge
         return self._apis[name]
 
     def listing(self) -> list[dict]:
@@ -516,6 +557,11 @@ def make_handler(reg: Registry, keys: dict[str, str], names: dict[str, str]):
                             body["approver"] = name
                             body["mfa"] = True                # holding the owner key stands in for MFA in this POC
                         return self._send(200, api.approve(m.group(1), body, reveal_token=not keys))
+                    m = re.fullmatch(r"/api/approvals/([\w-]+)/deny", path)
+                    if method == "POST" and m:
+                        if role == OPERATOR:
+                            return self._send(403, {"error": "only the owner can deny", "code": "forbidden"})
+                        return self._send(200, api.deny(m.group(1), name or str(body.get("approver") or "ui.user")))
                     m = re.fullmatch(r"/api/approvals/([\w-]+)/execute", path)
                     if method == "POST" and m:
                         return self._send(200, api.execute(m.group(1), name or str(body.get("requester") or "ui.user")))
@@ -551,7 +597,9 @@ def main() -> int:
 
     load_dotenv(ROOT / ".env")
     reg = Registry(Path(args.config), args.target)
+    reg.bridge = SlackBridge(reg, LOCK, role_names()[OWNER])
     api = reg.get(args.target)
+    reg.bridge.start()
     owner_key = os.environ.get("ACF_OWNER_KEY") or os.environ.get("ACF_APPROVER_KEY")
     op_key = os.environ.get("ACF_OPERATOR_KEY")
     names = role_names()

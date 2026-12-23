@@ -15,7 +15,7 @@ import { RunCapabilityModal } from "../components/RunCapabilityModal";
 import type { ShellOutletContext } from "../components/Shell";
 
 export function CapabilitiesPage() {
-  const { activeTarget, meData, refreshTick, refreshAll } =
+  const { activeTarget, overviewData, meData, refreshTick, refreshAll } =
     useOutletContext<ShellOutletContext>();
   const [caps, setCaps] = useState<Capability[]>([]);
   const [error, setError] = useState<unknown>(null);
@@ -149,6 +149,7 @@ export function CapabilitiesPage() {
           capability={selectedCap}
           target={activeTarget}
           me={meData}
+          slackApprovals={overviewData?.slack_approvals}
           onClose={() => setSelectedCap(null)}
           onCompleted={refreshAll}
         />

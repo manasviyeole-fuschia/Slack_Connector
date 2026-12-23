@@ -7,6 +7,7 @@ import {
   type CapabilityInputSchema,
   type MeResponse,
   type RunResponse,
+  type SlackApprovalsStatus,
 } from "../api";
 import { AccessBadge, KindBadge, RiskBadge, StatusBadge } from "./Badges";
 import { ErrorBanner } from "./ErrorBanner";
@@ -51,6 +52,7 @@ interface RunCapabilityModalProps {
   capability: Capability;
   target: string;
   me: MeResponse | null;
+  slackApprovals?: SlackApprovalsStatus;
   onClose: () => void;
   onCompleted: () => void;
 }
@@ -59,6 +61,7 @@ export function RunCapabilityModal({
   capability,
   target,
   me,
+  slackApprovals,
   onClose,
   onCompleted,
 }: RunCapabilityModalProps) {
@@ -554,7 +557,16 @@ export function RunCapabilityModal({
                     color: "var(--badge-amber-text)",
                   }}
                 >
-                  <strong>Waiting for the owner to approve</strong> — request{" "}
+                  <strong>
+                    {slackApprovals?.enabled
+                      ? `Sent to ${
+                          slackApprovals.owner_display_name ||
+                          slackApprovals.owner_name ||
+                          "the owner"
+                        } in Slack and waiting for approval.`
+                      : "Waiting for the owner to approve"}
+                  </strong>{" "}
+                  — request{" "}
                   <code className="font-mono-code">
                     {runResult.approval_request}
                   </code>{" "}

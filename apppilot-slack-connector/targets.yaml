@@ -73,11 +73,14 @@ targets:
       token_secret: SLACK_USER_TOKEN
     scope:
       managed_groups:
+      - thecoders
       - testingslack
       managed_accounts:
       - U0CP3SLLNGP
       account_domains: [gmail.com]
     policy:
       mode: live
+      tier_overrides:
+        add_to_group: approval
    
       

@@ -500,14 +500,24 @@ summary:focus-visible {
   }
 }
 
+.app-shell-grid.sidebar-collapsed {
+  grid-template-columns: 56px minmax(0, 1fr);
+}
+
+.app-shell-grid.sidebar-collapsed .app-sidebar {
+  display: none;
+}
+
 @media (max-width: 680px) {
-  .app-shell-grid {
+  .app-shell-grid,
+  .app-shell-grid.sidebar-collapsed {
     grid-template-columns: minmax(0, 1fr);
   }
   .app-rail {
     display: none;
   }
-  .app-sidebar {
+  .app-sidebar,
+  .app-shell-grid.sidebar-collapsed .app-sidebar {
     display: none;
     position: fixed;
     top: 52px;
@@ -518,7 +528,8 @@ summary:focus-visible {
     box-shadow: 0 12px 32px rgba(15, 23, 42, 0.16);
     overflow-y: auto;
   }
-  .app-sidebar.mobile-open {
+  .app-sidebar.mobile-open,
+  .app-shell-grid.sidebar-collapsed .app-sidebar.mobile-open {
     display: flex;
   }
   .mobile-nav-btn {

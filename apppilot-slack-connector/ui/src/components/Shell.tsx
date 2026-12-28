@@ -19,6 +19,7 @@ import {
   LogOut,
   Menu,
   Network,
+  PanelLeft,
   Plug,
   PlusCircle,
   Puzzle,
@@ -210,6 +211,7 @@ export function Shell() {
   );
   const [refreshTick, setRefreshTick] = useState(0);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [kanbanOpen, setKanbanOpen] = useState(true);
 
   const isAdmin = Boolean(meData?.roles?.includes("admin"));
@@ -322,22 +324,31 @@ export function Shell() {
   const connectorsActive = location.pathname.startsWith("/connectors");
 
   return (
-    <div className="app-shell-grid">
+    <div
+      className={`app-shell-grid ${
+        sidebarCollapsed ? "sidebar-collapsed" : ""
+      }`}
+    >
       {/* Far-left 56px icon rail matching Alias reference */}
       <nav className="app-rail" aria-label="Primary rail">
-        <Link
-          to="/connectors/slack/connect"
-          title={BRANDING.name}
+        <button
+          type="button"
+          aria-label={
+            sidebarCollapsed
+              ? "Expand navigation sidebar"
+              : "Collapse navigation sidebar"
+          }
+          title={
+            sidebarCollapsed
+              ? "Expand navigation sidebar"
+              : "Collapse navigation sidebar"
+          }
+          aria-expanded={!sidebarCollapsed}
+          onClick={() => setSidebarCollapsed((c) => !c)}
           className="app-rail-btn"
-          style={{
-            backgroundColor: "var(--ref-primary)",
-            color: "#ffffff",
-            fontWeight: 700,
-            fontSize: "13px",
-          }}
         >
-          {getInitials(BRANDING.name)}
-        </Link>
+          <PanelLeft size={18} />
+        </button>
         <Link
           to="/"
           aria-label="Dashboard"

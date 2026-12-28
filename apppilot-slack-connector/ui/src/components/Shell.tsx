@@ -73,10 +73,9 @@ function getInitials(name: string): string {
   return (parts[0][0] + parts[1][0]).toUpperCase();
 }
 
-function formatRoleLabel(role: MeResponse["role"] | undefined): string {
-  if (role === "owner") return "Owner";
-  if (role === "operator") return "Operator";
-  return "Open";
+function formatRolesLabel(roles: MeResponse["roles"] | undefined): string {
+  if (!roles || roles.length === 0) return "No roles";
+  return roles.map((r) => r.charAt(0).toUpperCase() + r.slice(1)).join(", ");
 }
 
 export function Shell() {
@@ -179,8 +178,12 @@ export function Shell() {
     }
   };
 
-  const handleSignOut = () => {
-    signOut();
+  const handleSignOut = async () => {
+    const nextUrl = await signOut();
+    if (nextUrl.startsWith("http://") || nextUrl.startsWith("https://")) {
+      window.location.assign(nextUrl);
+      return;
+    }
     navigate("/login", { replace: true });
   };
 
@@ -235,10 +238,12 @@ export function Shell() {
     breadcrumbs.push({ label: "Audit" });
   }
 
-  const userName = meData?.display_name || meData?.name || "Local user";
-  const roleLabel = formatRoleLabel(meData?.role);
+  const userName = meData?.display_name || meData?.email || meData?.name || "Signed-in user";
+  const roleLabel = formatRolesLabel(meData?.roles);
   const roleBadgeClass =
-    meData?.role === "owner" ? "badge badge-blue" : "badge badge-grey";
+    meData?.roles?.includes("admin") || meData?.roles?.includes("approver")
+      ? "badge badge-blue"
+      : "badge badge-grey";
   const pendingCount = overviewData?.pending_approvals ?? 0;
 
   return (
@@ -628,9 +633,12 @@ export function Shell() {
                 style={{
                   fontSize: "11px",
                   color: "var(--text-muted)",
+                  whiteSpace: "nowrap",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
                 }}
               >
-                {roleLabel}
+                {meData?.email || roleLabel}
               </div>
             </div>
           </div>
@@ -766,17 +774,15 @@ export function Shell() {
               <span className={roleBadgeClass}>{roleLabel}</span>
             </div>
 
-            {meData?.role !== "open" && (
-              <button
-                type="button"
-                className="btn-secondary"
-                style={{ height: "32px", padding: "0 10px", fontSize: "12px" }}
-                onClick={handleSignOut}
-              >
-                <LogOut size={13} />
-                <span>Sign out</span>
-              </button>
-            )}
+            <button
+              type="button"
+              className="btn-secondary"
+              style={{ height: "32px", padding: "0 10px", fontSize: "12px" }}
+              onClick={() => void handleSignOut()}
+            >
+              <LogOut size={13} />
+              <span>Sign out</span>
+            </button>
           </div>
         </header>
 

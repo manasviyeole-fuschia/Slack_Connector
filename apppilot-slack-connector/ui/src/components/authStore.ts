@@ -1,13 +1,12 @@
 import { createContext, useContext } from "react";
-import type { MeResponse } from "../api";
+import type { AuthConfigResponse, MeResponse } from "../api";
 
 export interface AuthContextValue {
   meData: MeResponse | null;
+  authConfigData: AuthConfigResponse | null;
   authReady: boolean;
-  requiresAuth: boolean;
   bootError: unknown;
-  signIn: (key: string) => Promise<MeResponse>;
-  signOut: () => void;
+  signOut: () => Promise<string>;
   retryBoot: () => void;
 }
 

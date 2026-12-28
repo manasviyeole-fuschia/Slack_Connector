@@ -28,7 +28,9 @@ export function RolePermissionsBanner({ me }: { me: MeResponse | null }) {
     sentences.push("You can pause writes.");
   }
 
-  const label = me.display_name || me.name || "Local user";
+  const label = me.display_name || me.email || me.name || "Signed-in user";
+  const rolesLabel =
+    me.roles && me.roles.length > 0 ? me.roles.join(", ") : "no roles";
 
   return (
     <div
@@ -44,7 +46,7 @@ export function RolePermissionsBanner({ me }: { me: MeResponse | null }) {
       }}
     >
       <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>
-        {`Signed in as ${label} (${me.role}).`}
+        {`Signed in as ${label} (${rolesLabel}).`}
       </span>{" "}
       {sentences.join(" ")}
     </div>

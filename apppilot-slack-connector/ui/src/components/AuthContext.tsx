@@ -4,23 +4,26 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { LogOut, ShieldAlert } from "lucide-react";
 import { Navigate, useLocation } from "react-router-dom";
 import {
   ApiError,
-  clearApiKey,
-  getApiKey,
+  authConfig as fetchAuthConfigApi,
+  clearCsrfToken,
+  logout as logoutApi,
   me as fetchMeApi,
-  setApiKey,
   subscribeUnauthorized,
+  type AuthConfigResponse,
   type MeResponse,
 } from "../api";
+import { BRANDING } from "../branding";
 import { AuthContext, useAuth } from "./authStore";
 import { ErrorBanner } from "./ErrorBanner";
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [meData, setMeData] = useState<MeResponse | null>(null);
+  const [authConfigData, setAuthConfigData] = useState<AuthConfigResponse | null>(null);
   const [authReady, setAuthReady] = useState(false);
-  const [requiresAuth, setRequiresAuth] = useState(false);
   const [bootError, setBootError] = useState<unknown>(null);
   const [probeTick, setProbeTick] = useState(0);
 
@@ -32,28 +35,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     let active = true;
-    fetchMeApi(undefined, { skipAuthRedirect: true })
-      .then((res) => {
-        if (!active) return;
-        setMeData(res);
-        setRequiresAuth(res.role !== "open");
+    Promise.all([
+      fetchAuthConfigApi().catch(() => null),
+      fetchMeApi(undefined, { skipAuthRedirect: true })
+        .then((res) => ({ ok: true as const, res }))
+        .catch((err) => ({ ok: false as const, err })),
+    ]).then(([cfg, meResult]) => {
+      if (!active) return;
+      setAuthConfigData(cfg);
+      if (meResult.ok) {
+        setMeData(meResult.res);
         setBootError(null);
-        setAuthReady(true);
-      })
-      .catch((err) => {
-        if (!active) return;
-        if (err instanceof ApiError && err.httpStatus === 401) {
-          clearApiKey();
-          setMeData(null);
-          setRequiresAuth(true);
-          setBootError(null);
-        } else {
-          setMeData(null);
-          setRequiresAuth(false);
-          setBootError(err);
-        }
-        setAuthReady(true);
-      });
+      } else if (
+        meResult.err instanceof ApiError &&
+        meResult.err.httpStatus === 401
+      ) {
+        clearCsrfToken();
+        setMeData(null);
+        setBootError(null);
+      } else {
+        setMeData(null);
+        setBootError(meResult.err);
+      }
+      setAuthReady(true);
+    });
     return () => {
       active = false;
     };
@@ -61,46 +66,33 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     return subscribeUnauthorized(() => {
-      clearApiKey();
+      clearCsrfToken();
       setMeData(null);
-      setRequiresAuth(true);
     });
   }, []);
 
-  const signIn = useCallback(async (key: string): Promise<MeResponse> => {
-    setApiKey(key);
+  const signOut = useCallback(async (): Promise<string> => {
+    let nextUrl = "/login";
     try {
-      const res = await fetchMeApi(undefined, { skipAuthRedirect: true });
-      setMeData(res);
-      setRequiresAuth(res.role !== "open");
-      setBootError(null);
-      setAuthReady(true);
-      return res;
-    } catch (err) {
-      clearApiKey();
-      setMeData(null);
-      if (err instanceof ApiError && err.httpStatus === 401) {
-        setRequiresAuth(true);
-        throw new Error("That key isn't recognised.");
+      const res = await logoutApi();
+      if (res.logout_url) {
+        nextUrl = res.logout_url;
       }
-      throw err;
+    } catch {
+      // Clear client session state even if network request fails.
     }
-  }, []);
-
-  const signOut = useCallback(() => {
-    clearApiKey();
+    clearCsrfToken();
     setMeData(null);
-    setRequiresAuth(true);
+    return nextUrl;
   }, []);
 
   return (
     <AuthContext.Provider
       value={{
         meData,
+        authConfigData,
         authReady,
-        requiresAuth,
         bootError,
-        signIn,
         signOut,
         retryBoot,
       }}
@@ -111,7 +103,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 }
 
 export function RequireAuth({ children }: { children: ReactNode }) {
-  const { meData, authReady, requiresAuth, bootError, retryBoot } = useAuth();
+  const { meData, authConfigData, authReady, bootError, signOut, retryBoot } =
+    useAuth();
   const location = useLocation();
 
   if (!authReady) {
@@ -154,8 +147,97 @@ export function RequireAuth({ children }: { children: ReactNode }) {
     );
   }
 
-  if (!meData || (requiresAuth && !getApiKey())) {
+  if (!meData) {
     return <Navigate to="/login" state={{ from: location }} replace />;
+  }
+
+  if (meData.roles.length === 0) {
+    return (
+      <div
+        style={{
+          minHeight: "100vh",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          backgroundColor: "var(--bg-page)",
+          padding: "24px",
+        }}
+      >
+        <div
+          className="card"
+          style={{ width: "100%", maxWidth: "440px", padding: "28px" }}
+        >
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: "10px",
+              marginBottom: "14px",
+            }}
+          >
+            <span
+              style={{
+                width: "34px",
+                height: "34px",
+                borderRadius: "8px",
+                backgroundColor: "var(--badge-amber-bg)",
+                color: "var(--badge-amber-fg)",
+                display: "inline-flex",
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <ShieldAlert size={18} />
+            </span>
+            <div>
+              <div
+                style={{
+                  fontSize: "12px",
+                  color: "var(--text-muted)",
+                  fontWeight: 500,
+                }}
+              >
+                {authConfigData?.org_name || BRANDING.name}
+              </div>
+              <h1
+                style={{
+                  margin: 0,
+                  fontSize: "18px",
+                  fontWeight: 700,
+                  color: "var(--text-primary)",
+                }}
+              >
+                No access yet, ask an admin
+              </h1>
+            </div>
+          </div>
+
+          <p
+            style={{
+              margin: "0 0 18px 0",
+              fontSize: "13px",
+              color: "var(--text-secondary)",
+              lineHeight: 1.5,
+            }}
+          >
+            You are signed in as{" "}
+            <strong className="font-mono-code">
+              {meData.email || meData.name}
+            </strong>
+            , but your account has not been assigned any application roles yet.
+          </p>
+
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => void signOut()}
+          >
+            <LogOut size={14} />
+            <span>Sign out</span>
+          </button>
+        </div>
+      </div>
+    );
   }
 
   return <>{children}</>;

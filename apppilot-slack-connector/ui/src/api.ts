@@ -1,6 +1,5 @@
 export const API_BASE = (
-  (import.meta.env.VITE_API_BASE as string | undefined)?.trim() ||
-  "http://127.0.0.1:8000/api"
+  (import.meta.env.VITE_API_BASE as string | undefined)?.trim() || "/api"
 ).replace(/\/+$/, "");
 
 export type BackendKind = "simulated" | "live";
@@ -8,7 +7,7 @@ export type PolicyMode = "live" | "dry_run_only" | string;
 export type CapabilityKind = "read" | "write";
 export type AccessTier = "read" | "operator" | "approval";
 export type RiskLevel = "low" | "medium" | "high";
-export type UserRole = "owner" | "operator" | "open";
+export type AppRole = "admin" | "operator" | "approver" | "viewer";
 
 export type RunStatus =
   | "ok"
@@ -131,6 +130,7 @@ export interface MatrixResponse {
 }
 
 export interface MeAbilities {
+  manage_access?: boolean;
   run_read: boolean;
   run_operator_tier: boolean;
   request_approval_tier: boolean;
@@ -140,10 +140,23 @@ export interface MeAbilities {
 }
 
 export interface MeResponse {
+  type?: "user" | "service_token";
+  user_id?: string | null;
   name: string | null;
+  email: string | null;
   display_name: string | null;
-  role: UserRole;
+  roles: AppRole[];
+  manual_roles?: AppRole[];
+  group_roles?: AppRole[];
+  scopes?: string[];
+  csrf_token?: string;
   can: MeAbilities;
+}
+
+export interface AuthConfigResponse {
+  configured: boolean;
+  missing: string[];
+  org_name: string;
 }
 
 export interface CapabilityInputSchema {
@@ -274,8 +287,8 @@ export class ApiError extends Error {
   }
 }
 
-// In-memory only API key and active target (never persisted to storage, cookies, code, or URLs).
-let inMemoryApiKey = "";
+// In-memory only CSRF token and active target (sessions live in HttpOnly cookies).
+let inMemoryCsrfToken = "";
 let activeTarget = "";
 
 const unauthorizedListeners = new Set<() => void>();
@@ -287,16 +300,12 @@ export function subscribeUnauthorized(listener: () => void): () => void {
   };
 }
 
-export function getApiKey(): string {
-  return inMemoryApiKey;
+export function setCsrfToken(token: string | undefined | null): void {
+  inMemoryCsrfToken = (token ?? "").trim();
 }
 
-export function setApiKey(key: string): void {
-  inMemoryApiKey = key.trim();
-}
-
-export function clearApiKey(): void {
-  inMemoryApiKey = "";
+export function clearCsrfToken(): void {
+  inMemoryCsrfToken = "";
 }
 
 export function getActiveTarget(): string {
@@ -331,17 +340,18 @@ function withTargetQuery(
 async function requestJson<T>(
   path: string,
   init?: {
-    method?: "GET" | "POST";
+    method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
     body?: Record<string, unknown>;
     skipAuthRedirect?: boolean;
   }
 ): Promise<T> {
+  const method = init?.method ?? "GET";
   const url = `${API_BASE}${path}`;
   const headers: Record<string, string> = {
     Accept: "application/json",
   };
-  if (inMemoryApiKey) {
-    headers["X-API-Key"] = inMemoryApiKey;
+  if (method !== "GET" && inMemoryCsrfToken) {
+    headers["X-CSRF-Token"] = inMemoryCsrfToken;
   }
   if (init?.body !== undefined) {
     headers["Content-Type"] = "application/json";
@@ -350,7 +360,8 @@ async function requestJson<T>(
   let response: Response;
   try {
     response = await fetch(url, {
-      method: init?.method ?? "GET",
+      method,
+      credentials: "include",
       headers,
       body: init?.body !== undefined ? JSON.stringify(init.body) : undefined,
     });
@@ -373,7 +384,7 @@ async function requestJson<T>(
 
   if (!response.ok) {
     if (response.status === 401 && !init?.skipAuthRedirect) {
-      inMemoryApiKey = "";
+      clearCsrfToken();
       unauthorizedListeners.forEach((listener) => listener());
     }
     const errObj =
@@ -421,13 +432,55 @@ export function status(targetOverride?: string): Promise<StatusResponse> {
   return requestJson<StatusResponse>(withTargetQuery("/status", targetOverride));
 }
 
-export function me(
+export function authConfig(): Promise<AuthConfigResponse> {
+  return requestJson<AuthConfigResponse>("/auth/config", {
+    skipAuthRedirect: true,
+  });
+}
+
+export function startSsoLogin(body: {
+  return_to?: string;
+  login_hint?: string;
+}): Promise<{ authorize_url: string; state: string; return_to: string }> {
+  return requestJson<{ authorize_url: string; state: string; return_to: string }>(
+    "/auth/login",
+    {
+      method: "POST",
+      body,
+      skipAuthRedirect: true,
+    }
+  );
+}
+
+export async function logout(): Promise<{
+  ok: boolean;
+  logout_url?: string | null;
+  redirect_to?: string;
+}> {
+  const res = await requestJson<{
+    ok: boolean;
+    logout_url?: string | null;
+    redirect_to?: string;
+  }>("/auth/logout", {
+    method: "POST",
+    body: {},
+    skipAuthRedirect: true,
+  });
+  clearCsrfToken();
+  return res;
+}
+
+export async function me(
   targetOverride?: string,
   opts?: { skipAuthRedirect?: boolean }
 ): Promise<MeResponse> {
-  return requestJson<MeResponse>(withTargetQuery("/me", targetOverride), {
+  const res = await requestJson<MeResponse>(withTargetQuery("/me", targetOverride), {
     skipAuthRedirect: opts?.skipAuthRedirect,
   });
+  if (res.csrf_token) {
+    setCsrfToken(res.csrf_token);
+  }
+  return res;
 }
 
 export function capabilities(targetOverride?: string): Promise<Capability[]> {

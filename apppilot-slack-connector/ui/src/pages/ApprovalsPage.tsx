@@ -127,15 +127,6 @@ export function ApprovalsPage() {
   };
 
   const handleApproveDirect = async (id: string, req: ApprovalRequest) => {
-    // In open mode (no server keys), ask for approver name; in key mode send {} directly.
-    if (meData?.role === "open") {
-      setOpenApproveTarget({ id, req });
-      setOpenApprover("");
-      setOpenMfa(true);
-      setActionError(null);
-      return;
-    }
-
     setBusyId(id);
     setActionError(null);
     setActionBanner(null);

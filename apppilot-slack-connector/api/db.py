@@ -64,6 +64,8 @@ class AppDatabase:
                 self._apply_migration_v3(db)
             if 4 not in done:
                 self._apply_migration_v4(db)
+            if 5 not in done:
+                self._apply_migration_v5(db)
 
     def _apply_migration_v1(self, db: sqlite3.Connection) -> None:
         now = _now()
@@ -349,6 +351,23 @@ class AppDatabase:
                 db.execute("ROLLBACK")
             raise
 
+    def _apply_migration_v5(self, db: sqlite3.Connection) -> None:
+        now = _now()
+        sess_cols = {r["name"] for r in db.execute("PRAGMA table_info(sessions)").fetchall()}
+        ap_cols = {r["name"] for r in db.execute("PRAGMA table_info(approval_requests)").fetchall()}
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            if "session_roles_json" not in sess_cols:
+                db.execute("ALTER TABLE sessions ADD COLUMN session_roles_json TEXT")
+            if "decided_via" not in ap_cols:
+                db.execute("ALTER TABLE approval_requests ADD COLUMN decided_via TEXT")
+            db.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (5, ?)", (now,))
+            db.execute("COMMIT")
+        except Exception:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
+
     # ---- Organizations & Settings -------------------------------------------------
 
     def get_organization(self, org_id: str = "default") -> dict[str, Any]:
@@ -521,6 +540,45 @@ class AppDatabase:
                     db.execute("ROLLBACK")
                 raise
         return self.get_user(user_id)  # type: ignore[return-value]
+
+    def upsert_verified_key_user(
+        self,
+        org_id: str,
+        email: str,
+        display_name: str,
+    ) -> dict[str, Any]:
+        """Upsert an active Slack-verified workspace user without storing session-specific key roles."""
+        norm_email = email.strip().lower()
+        name = (display_name or norm_email.split("@", 1)[0]).strip()
+        now = _now()
+        with self._lock, self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                row = db.execute(
+                    "SELECT * FROM users WHERE org_id = ? AND lower(email) = ?",
+                    (org_id, norm_email),
+                ).fetchone()
+                if row:
+                    if row["status"] != "active":
+                        raise PolicyDenied("your user account is disabled; contact an admin")
+                    uid = row["id"]
+                    db.execute(
+                        "UPDATE users SET display_name = ?, updated_at = ? WHERE id = ?",
+                        (name, now, uid),
+                    )
+                else:
+                    uid = _new_id("usr_")
+                    db.execute(
+                        """INSERT INTO users (id, org_id, email, display_name, status, created_at, updated_at)
+                           VALUES (?, ?, ?, ?, 'active', ?, ?)""",
+                        (uid, org_id, norm_email, name, now, now),
+                    )
+                db.execute("COMMIT")
+            except Exception:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+                raise
+        return self.get_user(uid)  # type: ignore[return-value]
 
     def upsert_oidc_user(
         self,
@@ -911,15 +969,18 @@ class AppDatabase:
         ttl_seconds: int = 8 * 3600,
         *,
         csrf_token: str | None = None,
+        session_roles: list[str] | None = None,
     ) -> str:
         sid = _new_id("ses_")
         now = _now()
         csrf = csrf_token or secrets.token_urlsafe(32)
+        roles_json = json.dumps(self._validate_roles(session_roles)) if session_roles is not None else None
         with self._lock, self._connect() as db:
             db.execute(
-                """INSERT INTO sessions (id, org_id, user_id, session_hash, csrf_token, expires_at, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (sid, org_id, user_id, session_hash, csrf, now + ttl_seconds, now),
+                """INSERT INTO sessions (
+                       id, org_id, user_id, session_hash, csrf_token, session_roles_json, expires_at, created_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (sid, org_id, user_id, session_hash, csrf, roles_json, now + ttl_seconds, now),
             )
         return sid
 
@@ -938,23 +999,28 @@ class AppDatabase:
             ).fetchone()
             if not row:
                 return None
-            manual_roles = [
-                r["role"]
-                for r in db.execute(
-                    "SELECT role FROM user_roles WHERE user_id = ? ORDER BY role",
-                    (row["user_id"],),
-                ).fetchall()
-            ]
-            group_roles = sorted(
-                {
+            if row["session_roles_json"] is not None:
+                roles = sorted(set(json.loads(row["session_roles_json"] or "[]")))
+                manual_roles = roles
+                group_roles: list[str] = []
+            else:
+                manual_roles = [
                     r["role"]
                     for r in db.execute(
-                        "SELECT role FROM user_group_roles WHERE user_id = ?",
+                        "SELECT role FROM user_roles WHERE user_id = ? ORDER BY role",
                         (row["user_id"],),
                     ).fetchall()
-                }
-            )
-            roles = sorted(set(manual_roles) | set(group_roles))
+                ]
+                group_roles = sorted(
+                    {
+                        r["role"]
+                        for r in db.execute(
+                            "SELECT role FROM user_group_roles WHERE user_id = ?",
+                            (row["user_id"],),
+                        ).fetchall()
+                    }
+                )
+                roles = sorted(set(manual_roles) | set(group_roles))
             return {
                 "session_id": row["id"],
                 "org_id": row["org_id"],
@@ -964,6 +1030,7 @@ class AppDatabase:
                 "manual_roles": manual_roles,
                 "group_roles": group_roles,
                 "roles": roles,
+                "key_session": row["session_roles_json"] is not None,
                 "csrf_token": row["csrf_token"] or "",
                 "expires_at": row["expires_at"],
             }
@@ -995,8 +1062,9 @@ class AppDatabase:
         ttl_minutes: int = 30,
         request_id: str | None = None,
         app_type: str = "slack",
+        allow_env_approver: bool = False,
     ) -> dict[str, Any]:
-        if self.count_role_holders(org_id, "approver") == 0:
+        if not allow_env_approver and self.count_role_holders(org_id, "approver") == 0:
             raise PolicyDenied(
                 "No user holds the approver role. Ask an admin to assign an approver in Settings > Access."
             )
@@ -1085,6 +1153,7 @@ class AppDatabase:
         actor_roles: list[str] | set[str],
         decision: str,
         acf_token_ciphertext: str | None = None,
+        decided_via: str | None = None,
     ) -> dict[str, Any]:
         if decision not in ("approved", "denied"):
             raise ACFError("decision must be 'approved' or 'denied'", "invalid_input")
@@ -1131,9 +1200,10 @@ class AppDatabase:
                 db.execute(
                     """UPDATE approval_requests
                        SET status = ?, decided_by_user_id = ?, decided_by_name = ?, decided_at = ?,
-                           acf_token_ciphertext = COALESCE(?, acf_token_ciphertext)
+                           acf_token_ciphertext = COALESCE(?, acf_token_ciphertext),
+                           decided_via = COALESCE(?, decided_via)
                        WHERE id = ?""",
-                    (decision, actor_user_id, actor_name, now, acf_token_ciphertext, request_id),
+                    (decision, actor_user_id, actor_name, now, acf_token_ciphertext, decided_via, request_id),
                 )
                 updated = db.execute("SELECT * FROM approval_requests WHERE id = ?", (request_id,)).fetchone()
                 db.execute("COMMIT")
@@ -1164,7 +1234,14 @@ class AppDatabase:
             ).fetchall()
         }
 
-    def verify_execution_eligible(self, *, org_id: str, request_id: str, actor_user_id: str) -> dict[str, Any]:
+    def verify_execution_eligible(
+        self,
+        *,
+        org_id: str,
+        request_id: str,
+        actor_user_id: str,
+        actor_roles: list[str] | set[str] | None = None,
+    ) -> dict[str, Any]:
         """Pre-check runtime roles of both requester and approver before execution planning."""
         with self._connect() as db:
             row = db.execute(
@@ -1180,7 +1257,8 @@ class AppDatabase:
             req_user = db.execute("SELECT * FROM users WHERE id = ?", (row["requester_user_id"],)).fetchone()
             if not req_user or req_user["status"] != "active":
                 raise PolicyDenied("requester account is inactive")
-            if "operator" not in self._live_roles_in_tx(db, req_user["id"]):
+            req_roles = set(actor_roles or ()) | self._live_roles_in_tx(db, req_user["id"])
+            if "operator" not in req_roles:
                 raise PolicyDenied("requester no longer holds the operator role")
 
             if not row["decided_by_user_id"]:
@@ -1188,7 +1266,7 @@ class AppDatabase:
             app_user = db.execute("SELECT * FROM users WHERE id = ?", (row["decided_by_user_id"],)).fetchone()
             if not app_user or app_user["status"] != "active":
                 raise PolicyDenied("approver account is inactive")
-            if "approver" not in self._live_roles_in_tx(db, app_user["id"]):
+            if row["decided_via"] != "key_session" and "approver" not in self._live_roles_in_tx(db, app_user["id"]):
                 raise PolicyDenied("approver no longer holds the approver role")
 
             settings = db.execute(
@@ -1196,7 +1274,10 @@ class AppDatabase:
                 (org_id,),
             ).fetchone()
             block_self = bool(settings["requester_cannot_approve_own"] if settings else 1)
-            if block_self and req_user["id"] == app_user["id"]:
+            if block_self and (
+                req_user["id"] == app_user["id"]
+                or req_user["email"].strip().lower() == app_user["email"].strip().lower()
+            ):
                 raise PolicyDenied("requester cannot approve their own request")
             return self._format_approval(row)
 
@@ -1207,6 +1288,7 @@ class AppDatabase:
         request_id: str,
         capability: str,
         plan_hash: str,
+        actor_roles: list[str] | set[str] | None = None,
     ) -> tuple[dict[str, Any], list[str]]:
         """Atomically re-verify requester/approver roles, plan hash, and burn the single-use approval."""
         with self._lock, self._connect() as db:
@@ -1227,14 +1309,15 @@ class AppDatabase:
                 req_user = db.execute("SELECT * FROM users WHERE id = ?", (req_uid,)).fetchone() if req_uid else None
                 if not req_user or req_user["status"] != "active":
                     raise PolicyDenied("requester account is inactive")
-                if "operator" not in self._live_roles_in_tx(db, req_user["id"]):
+                req_roles = set(actor_roles or ()) | self._live_roles_in_tx(db, req_user["id"])
+                if "operator" not in req_roles:
                     raise PolicyDenied("requester no longer holds the operator role")
 
                 app_uid = row["decided_by_user_id"]
                 app_user = db.execute("SELECT * FROM users WHERE id = ?", (app_uid,)).fetchone() if app_uid else None
                 if not app_user or app_user["status"] != "active":
                     raise PolicyDenied("approver account is inactive")
-                if "approver" not in self._live_roles_in_tx(db, app_user["id"]):
+                if row["decided_via"] != "key_session" and "approver" not in self._live_roles_in_tx(db, app_user["id"]):
                     raise PolicyDenied("approver no longer holds the approver role")
 
                 settings = db.execute(
@@ -1242,7 +1325,10 @@ class AppDatabase:
                     (org_id,),
                 ).fetchone()
                 block_self = bool(settings["requester_cannot_approve_own"] if settings else 1)
-                if block_self and req_user["id"] == app_user["id"]:
+                if block_self and (
+                    req_user["id"] == app_user["id"]
+                    or req_user["email"].strip().lower() == app_user["email"].strip().lower()
+                ):
                     raise PolicyDenied("requester cannot approve their own request")
 
                 cur = db.execute(
@@ -1589,6 +1675,70 @@ class AppDatabase:
                 )
         return self.get_connector_connection(org_id, target, app_type=app_type)  # type: ignore[return-value]
 
+    def mark_connector_activated(
+        self,
+        org_id: str,
+        target: str,
+        *,
+        workspace_id: str | None,
+        workspace_name: str | None,
+        workspace_url: str | None,
+        scopes: list[str],
+        test_summary: dict[str, Any] | None,
+        actor: str,
+        connected_by_user_id: str | None = None,
+        app_type: str = "slack",
+    ) -> dict[str, Any]:
+        clean_scopes = sorted({str(s).strip() for s in scopes if str(s).strip()})
+        summary_json = json.dumps(test_summary) if test_summary is not None else None
+        now = _now()
+        with self._lock, self._connect() as db:
+            existing = db.execute(
+                "SELECT * FROM connector_connections WHERE org_id = ? AND app_type = ? AND target = ?",
+                (org_id, app_type, target),
+            ).fetchone()
+            if existing:
+                db.execute(
+                    """UPDATE connector_connections
+                       SET workspace_id = ?, workspace_name = ?, workspace_url = ?,
+                           credential_storage = 'env', status = 'active',
+                           scopes_json = ?, test_summary_json = ?, connected_by_user_id = ?, updated_at = ?
+                       WHERE id = ?""",
+                    (
+                        workspace_id,
+                        workspace_name,
+                        workspace_url,
+                        json.dumps(clean_scopes),
+                        summary_json,
+                        connected_by_user_id,
+                        now,
+                        existing["id"],
+                    ),
+                )
+            else:
+                cid = _new_id("con_")
+                db.execute(
+                    """INSERT INTO connector_connections (
+                           id, org_id, app_type, target, workspace_id, workspace_name, workspace_url,
+                           install_mode, credential_storage, status, scopes_json, test_summary_json,
+                           connected_by_user_id, created_at, updated_at
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, 'consent_workspace', 'env', 'active', ?, ?, ?, ?, ?)""",
+                    (
+                        cid, org_id, app_type, target, workspace_id, workspace_name, workspace_url,
+                        json.dumps(clean_scopes), summary_json, connected_by_user_id, now, now,
+                    ),
+                )
+        self.record_audit_event(
+            org_id=org_id,
+            app_type=app_type,
+            target=target,
+            actor=actor,
+            action="connector_activated",
+            event_target=target,
+            result="active",
+        )
+        return self.get_connector_connection(org_id, target, app_type=app_type)  # type: ignore[return-value]
+
     def disconnect_connector(self, org_id: str, target: str, *, actor: str, app_type: str = "slack") -> dict[str, Any]:
         now = _now()
         with self._lock, self._connect() as db:
@@ -1603,6 +1753,19 @@ class AppDatabase:
                            refresh_token_ciphertext = NULL, token_expires_at = NULL, updated_at = ?
                        WHERE id = ?""",
                     (now, existing["id"]),
+                )
+            else:
+                cid = _new_id("con_")
+                db.execute(
+                    """INSERT INTO connector_connections (
+                           id, org_id, app_type, target, install_mode, credential_storage, status,
+                           scopes_json, alerts_channel_enabled, deactivate_enabled,
+                           reauth_days, notify_group, created_at, updated_at
+                       ) VALUES (
+                           ?, ?, ?, ?, 'consent_workspace', 'env', 'disconnected',
+                           '[]', 0, 0, 180, 'IT Admins', ?, ?
+                       )""",
+                    (cid, org_id, app_type, target, now, now),
                 )
         self.record_audit_event(
             org_id=org_id,

@@ -1,18 +1,23 @@
 import { useState } from "react";
+import { Link } from "react-router-dom";
 import {
   AlertCircle,
+  Bot,
   CheckCircle2,
   ChevronDown,
   Lock,
   Play,
   RefreshCw,
+  Send,
   ShieldCheck,
   XCircle,
 } from "lucide-react";
 import {
   activateSlackConnector,
+  requestSlackConnector,
   saveSlackConfig,
   testSlackConnector,
+  type MeResponse,
   type SlackConnectorStateResponse,
   type SlackInstallMode,
   type SlackTestStep,
@@ -32,17 +37,29 @@ interface ChecklistStep {
 interface Step2ConfigureAndReviewProps {
   mode: "review" | "manual";
   stateData: SlackConnectorStateResponse;
+  meData: MeResponse | null;
   target: string;
+  initialTestSteps?: SlackTestStep[] | null;
   refreshTick: number;
   onBack: () => void;
   onSaved: () => void;
   onActivated: () => void;
 }
 
+function NotActiveYetPill() {
+  return (
+    <span className="badge badge-grey" style={{ fontSize: "11px" }}>
+      Not active yet
+    </span>
+  );
+}
+
 export function Step2ConfigureAndReview({
   mode,
   stateData,
+  meData,
   target,
+  initialTestSteps = null,
   refreshTick,
   onBack,
   onSaved,
@@ -50,6 +67,7 @@ export function Step2ConfigureAndReview({
 }: Step2ConfigureAndReviewProps) {
   const conn = stateData.connection;
   const lim = stateData.limits;
+  const isOwner = Boolean(meData?.roles?.includes("admin"));
 
   const [installMode, setInstallMode] = useState<SlackInstallMode>(
     conn?.install_mode ?? "consent_workspace"
@@ -81,8 +99,12 @@ export function Step2ConfigureAndReview({
 
   const [testing, setTesting] = useState(false);
   const [testSteps, setTestSteps] = useState<SlackTestStep[] | null>(
-    conn?.test_summary?.steps ?? null
+    initialTestSteps ?? conn?.test_summary?.steps ?? null
   );
+
+  const [reqNote, setReqNote] = useState("");
+  const [reqBusy, setReqBusy] = useState(false);
+  const [reqMsg, setReqMsg] = useState<string | null>(null);
 
   // Dialogs: Rotation -> Connecting checklist -> Success
   const [rotationOpen, setRotationOpen] = useState(false);
@@ -111,6 +133,7 @@ export function Step2ConfigureAndReview({
   };
 
   const handleSaveOnly = async () => {
+    if (!isOwner) return;
     setSaving(true);
     setSaveErr(null);
     setSaveMsg(null);
@@ -126,6 +149,7 @@ export function Step2ConfigureAndReview({
   };
 
   const handleRunTest = async () => {
+    if (!isOwner) return;
     setTesting(true);
     setSaveErr(null);
     try {
@@ -138,23 +162,42 @@ export function Step2ConfigureAndReview({
     }
   };
 
+  const handleRequestChange = async () => {
+    setReqBusy(true);
+    setSaveErr(null);
+    setReqMsg(null);
+    try {
+      const res = await requestSlackConnector({
+        target,
+        reason:
+          reqNote.trim() ||
+          `Requested permissions: ${scopes.join(", ")} (ceiling: ${ceiling})`,
+      });
+      setReqMsg(`${res.message} Request ID: ${res.request.id}`);
+      setReqNote("");
+      onSaved();
+    } catch (err) {
+      setSaveErr(err);
+    } finally {
+      setReqBusy(false);
+    }
+  };
+
   const runActivationPipeline = async () => {
+    if (!isOwner) return;
     setRotationOpen(false);
     setChecklistOpen(true);
     setChecklistBusy(true);
     setChecklistError(null);
 
     const initial: ChecklistStep[] = [
-      { id: "save", label: "Save connector configuration & limits", status: "running" },
-      { id: "test", label: "Run Slack configuration & credential checks", status: "pending" },
-      { id: "activate", label: "Verify saved Slack OAuth authorization", status: "pending" },
+      { id: "save", label: "Save permissions and limits", status: "running" },
+      { id: "test", label: "Verify .env Slack token against workspace", status: "pending" },
+      { id: "activate", label: "Mark connector live in App Pilot", status: "pending" },
     ];
     setChecklistSteps(initial);
 
-    const updateStep = (
-      id: string,
-      patch: Partial<ChecklistStep>
-    ) => {
+    const updateStep = (id: string, patch: Partial<ChecklistStep>) => {
       setChecklistSteps((prev) =>
         prev.map((s) => (s.id === id ? { ...s, ...patch } : s))
       );
@@ -171,12 +214,18 @@ export function Step2ConfigureAndReview({
         status: testRes.ok ? "done" : "error",
         detail: testRes.steps.map((s) => s.detail).join(" · "),
       });
+      if (!testRes.ok) {
+        throw new Error(
+          testRes.steps.find((s) => !s.ok)?.detail ||
+            "Slack workspace verification failed"
+        );
+      }
 
       updateStep("activate", { status: "running" });
       await activateSlackConnector(target);
       updateStep("activate", {
         status: "done",
-        detail: "Slack OAuth connection active",
+        detail: "Slack connector active in App Pilot",
       });
 
       setChecklistBusy(false);
@@ -196,36 +245,42 @@ export function Step2ConfigureAndReview({
     }
   };
 
-  const hasOAuthToken = Boolean(conn?.has_token && conn?.status === "active");
+  const tokenOk = stateData.env_slack_configured;
+  const workspaceName =
+    stateData.workspace.name || conn?.workspace_name || target;
+  const workspaceId = stateData.workspace.team_id || conn?.workspace_id || "-";
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
-      {/* Auth Status Banner */}
-      {hasOAuthToken ? (
+      {/* Prefilled Banner */}
+      {tokenOk ? (
         <div className="ref-authok-banner" role="status">
           <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
             <CheckCircle2 size={18} color="#166534" />
             <div>
               <div style={{ fontSize: "14px", fontWeight: 700, color: "#166534" }}>
-                Approved in Slack / Authenticated
+                {mode === "manual"
+                  ? `Configure manually · ${workspaceName}`
+                  : `Slack token verified · ${workspaceName}`}
               </div>
               <div style={{ fontSize: "12px", color: "#15803d", marginTop: "2px" }}>
-                Workspace:{" "}
-                <strong>{conn?.workspace_name || target}</strong> (
-                <span className="mono">{conn?.workspace_id || "-"}</span>)
+                Workspace ID <span className="mono">{workspaceId}</span> ·
+                Credential source: <span className="mono">.env</span> (server-only)
               </div>
             </div>
           </div>
-          <span className="badge badge-green">OAuth verified</span>
+          <span className="badge badge-green">
+            {conn?.status === "active" ? "Live" : "Ready to activate"}
+          </span>
         </div>
       ) : (
         <div
-          role="status"
+          role="alert"
           style={{
             padding: "14px 16px",
             borderRadius: "10px",
-            backgroundColor: "#fffbeb",
-            border: "1px solid #fde68a",
+            backgroundColor: "#fef2f2",
+            border: "1px solid #fecaca",
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
@@ -234,21 +289,34 @@ export function Step2ConfigureAndReview({
           }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-            <AlertCircle size={18} color="#b45309" />
+            <AlertCircle size={18} color="#b91c1c" />
             <div>
-              <div style={{ fontSize: "14px", fontWeight: 700, color: "#92400e" }}>
-                {mode === "manual"
-                  ? "Configure manually"
-                  : "Review settings (Slack authorization pending)"}
+              <div style={{ fontSize: "14px", fontWeight: 700, color: "#991b1b" }}>
+                Slack token check failed
               </div>
-              <div style={{ fontSize: "12px", color: "#78350f", marginTop: "2px" }}>
-                Target <span className="mono">{target}</span> does not have a
-                saved Slack OAuth token yet. Settings saved here are enforced by
-                the server immediately.
+              <div style={{ fontSize: "12px", color: "#7f1d1d", marginTop: "2px" }}>
+                {stateData.health.error ||
+                  "Verify SLACK_* environment variables before activating."}
               </div>
             </div>
           </div>
-          <span className="badge badge-amber">Not authorized yet</span>
+          <span className="badge badge-red">Unreachable</span>
+        </div>
+      )}
+
+      {!isOwner && (
+        <div
+          style={{
+            padding: "12px 14px",
+            borderRadius: "8px",
+            backgroundColor: "#eff6ff",
+            border: "1px solid #bfdbfe",
+            color: "#1e3a8a",
+            fontSize: "13px",
+          }}
+        >
+          Signed in with the <strong>operator key</strong>. Controls below are
+          read-only; submit a change request at the bottom if updates are needed.
         </div>
       )}
 
@@ -260,6 +328,16 @@ export function Step2ConfigureAndReview({
           </span>
         </div>
       )}
+      {reqMsg && (
+        <div className="ref-authok-banner" role="status">
+          <span style={{ fontSize: "13px", fontWeight: 600, color: "#166534" }}>
+            {reqMsg}
+          </span>
+          <Link to="/approvals" className="btn-secondary">
+            View Approvals
+          </Link>
+        </div>
+      )}
 
       {/* Collapsible 1: Test */}
       <details className="ref-accordion" open>
@@ -268,9 +346,9 @@ export function Step2ConfigureAndReview({
           <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
             {testSteps ? (
               testSteps.every((s) => s.ok) ? (
-                <span className="badge badge-green">Passing</span>
+                <span className="badge badge-green">Passed</span>
               ) : (
-                <span className="badge badge-amber">Attention needed</span>
+                <span className="badge badge-red">Failed</span>
               )
             ) : (
               <span className="badge badge-grey">Not run</span>
@@ -281,17 +359,19 @@ export function Step2ConfigureAndReview({
         <div className="ref-accordion-body">
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", flexWrap: "wrap" }}>
             <span style={{ fontSize: "13px", color: "var(--text-secondary)" }}>
-              Runs server checks against Slack OAuth app config and saved
-              workspace credentials.
+              Tests the <span className="mono">.env</span> Slack token against{" "}
+              <span className="mono">auth.test</span> and reads granted scopes.
             </span>
-            <button
-              type="button"
-              className="btn-secondary"
-              disabled={testing}
-              onClick={handleRunTest}
-            >
-              <Play size={14} /> {testing ? "Testing..." : "Run test"}
-            </button>
+            {isOwner && (
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={testing}
+                onClick={handleRunTest}
+              >
+                <Play size={14} /> {testing ? "Testing..." : "Run test"}
+              </button>
+            )}
           </div>
           {testSteps && (
             <div style={{ marginTop: "12px", display: "flex", flexDirection: "column", gap: "8px" }}>
@@ -327,7 +407,7 @@ export function Step2ConfigureAndReview({
         </div>
       </details>
 
-      {/* Collapsible 2: Sign-in method */}
+      {/* Collapsible 2: Sign-in / Install method */}
       <details className="ref-accordion" open={mode === "manual"}>
         <summary>
           <span>Sign-in method</span>
@@ -347,12 +427,13 @@ export function Step2ConfigureAndReview({
                 display: "flex",
                 alignItems: "flex-start",
                 gap: "10px",
-                cursor: "pointer",
+                cursor: isOwner ? "pointer" : "not-allowed",
               }}
             >
               <input
                 type="radio"
                 name="installMode"
+                disabled={!isOwner}
                 checked={installMode === "consent_org"}
                 onChange={() => setInstallMode("consent_org")}
                 style={{ marginTop: "3px" }}
@@ -372,12 +453,13 @@ export function Step2ConfigureAndReview({
                 display: "flex",
                 alignItems: "flex-start",
                 gap: "10px",
-                cursor: "pointer",
+                cursor: isOwner ? "pointer" : "not-allowed",
               }}
             >
               <input
                 type="radio"
                 name="installMode"
+                disabled={!isOwner}
                 checked={installMode === "consent_workspace"}
                 onChange={() => {
                   setInstallMode("consent_workspace");
@@ -419,6 +501,7 @@ export function Step2ConfigureAndReview({
             installMode={installMode}
             alertsChannelEnabled={alertsChannelEnabled}
             deactivateEnabled={deactivateEnabled}
+            disabled={!isOwner}
             onChangeScopes={setScopes}
             onChangeAlertsEnabled={setAlertsChannelEnabled}
             onChangeDeactivateEnabled={setDeactivateEnabled}
@@ -426,33 +509,51 @@ export function Step2ConfigureAndReview({
         </div>
       </details>
 
-      {/* Collapsible 4: Credential rotation */}
+      {/* Collapsible 4: Agents who can access (brought back from reference, labeled Not active yet) */}
+      <details className="ref-accordion">
+        <summary>
+          <span>Agents who can access</span>
+          <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+            <NotActiveYetPill />
+            <ChevronDown size={15} />
+          </span>
+        </summary>
+        <div className="ref-accordion-body" style={{ display: "flex", flexDirection: "column", gap: "10px", opacity: 0.72 }}>
+          <div style={{ fontSize: "12px", color: "var(--text-muted)" }}>
+            Agent-level access bindings are not backed yet and are disabled.
+          </div>
+          {["Access review agent", "Helpdesk agent", "Security triage agent"].map((ag) => (
+            <label key={ag} title="Not active yet" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "8px 10px", borderRadius: "6px", border: "1px solid var(--border-default)", backgroundColor: "#f9fafb", cursor: "not-allowed" }}>
+              <span style={{ display: "inline-flex", alignItems: "center", gap: "8px", fontSize: "13px" }}>
+                <input type="checkbox" disabled />
+                <Bot size={14} color="#6b7280" /> {ag}
+              </span>
+              <NotActiveYetPill />
+            </label>
+          ))}
+        </div>
+      </details>
+
+      {/* Collapsible 5: Credential rotation */}
       <details className="ref-accordion">
         <summary>
           <span>Credential rotation &amp; reminder</span>
           <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
             <span className="badge badge-grey">
-              {conn?.rotation_enabled
-                ? "12h token rotation active"
-                : "Does not expire, rotation off"}
+              {reauthDays}d reminder · {notifyGroup}
             </span>
             <ChevronDown size={15} />
           </span>
         </summary>
         <div className="ref-accordion-body" style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
-          <div style={{ fontSize: "13px", color: "var(--text-secondary)" }}>
-            When Slack token rotation is enabled in your Slack app, access
-            tokens last 12 hours and App Pilot refreshes them automatically on the
-            server. Otherwise tokens do not expire and App Pilot tracks a
-            re-authorization reminder interval below.
-          </div>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "12px" }}>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: "12px" }}>
             <label style={{ fontSize: "13px", fontWeight: 600 }}>
               Re-authorization reminder (days)
               <input
                 type="number"
                 min={30}
                 max={365}
+                disabled={!isOwner}
                 value={reauthDays}
                 onChange={(e) =>
                   setReauthDays(Number.parseInt(e.target.value || "180", 10))
@@ -470,9 +571,10 @@ export function Step2ConfigureAndReview({
               />
             </label>
             <label style={{ fontSize: "13px", fontWeight: 600 }}>
-              Notify group before expiry
+              Notify group
               <input
                 type="text"
+                disabled={!isOwner}
                 value={notifyGroup}
                 onChange={(e) => setNotifyGroup(e.target.value)}
                 style={{
@@ -487,11 +589,32 @@ export function Step2ConfigureAndReview({
                 }}
               />
             </label>
+            <label style={{ fontSize: "13px", fontWeight: 600, color: "#6b7280" }} title="Not active yet">
+              <span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                On rotation failure <NotActiveYetPill />
+              </span>
+              <select
+                disabled
+                defaultValue="keep"
+                style={{
+                  display: "block",
+                  width: "100%",
+                  marginTop: "6px",
+                  height: "36px",
+                  padding: "0 10px",
+                  borderRadius: "8px",
+                  border: "1px solid var(--border-default)",
+                  backgroundColor: "#f3f4f6",
+                }}
+              >
+                <option value="keep">Keep existing token live and alert</option>
+              </select>
+            </label>
           </div>
         </div>
       </details>
 
-      {/* Collapsible 5: Limits */}
+      {/* Collapsible 6: Limits */}
       <details className="ref-accordion">
         <summary>
           <span>Limits &amp; write ceiling</span>
@@ -502,13 +625,14 @@ export function Step2ConfigureAndReview({
             <ChevronDown size={15} />
           </span>
         </summary>
-        <div className="ref-accordion-body" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "12px" }}>
+        <div className="ref-accordion-body" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: "12px" }}>
           <label style={{ fontSize: "13px", fontWeight: 600 }}>
             Max writes per hour
             <input
               type="number"
               min={0}
               max={500}
+              disabled={!isOwner}
               value={maxWritesPerHour}
               onChange={(e) =>
                 setMaxWritesPerHour(Number.parseInt(e.target.value || "0", 10))
@@ -528,6 +652,7 @@ export function Step2ConfigureAndReview({
           <label style={{ fontSize: "13px", fontWeight: 600 }}>
             Permission ceiling
             <select
+              disabled={!isOwner}
               value={ceiling}
               onChange={(e) =>
                 setCeiling(
@@ -552,6 +677,27 @@ export function Step2ConfigureAndReview({
               <option value="Read only">Read only</option>
             </select>
           </label>
+          <label style={{ fontSize: "13px", fontWeight: 600, color: "#6b7280" }} title="Not active yet">
+            <span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+              Bulk change threshold <NotActiveYetPill />
+            </span>
+            <input
+              type="text"
+              disabled
+              value="Disabled"
+              style={{
+                display: "block",
+                width: "100%",
+                marginTop: "6px",
+                height: "36px",
+                padding: "0 10px",
+                borderRadius: "8px",
+                border: "1px solid var(--border-default)",
+                backgroundColor: "#f3f4f6",
+                boxSizing: "border-box",
+              }}
+            />
+          </label>
           <label
             style={{
               display: "flex",
@@ -559,11 +705,11 @@ export function Step2ConfigureAndReview({
               gap: "8px",
               fontSize: "13px",
               fontWeight: 600,
-              marginTop: "22px",
             }}
           >
             <input
               type="checkbox"
+              disabled={!isOwner}
               checked={paused}
               onChange={(e) => setPaused(e.target.checked)}
             />
@@ -572,30 +718,40 @@ export function Step2ConfigureAndReview({
         </div>
       </details>
 
-      {/* Collapsible 6: Credential storage */}
+      {/* Collapsible 7: Credential storage */}
       <details className="ref-accordion">
         <summary>
           <span>Credential storage</span>
           <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
-            <span className="badge badge-grey">Encrypted DB</span>
+            <span className="badge badge-grey">Server .env</span>
             <ChevronDown size={15} />
           </span>
         </summary>
-        <div className="ref-accordion-body" style={{ display: "flex", alignItems: "center", gap: "10px", fontSize: "13px", color: "var(--text-secondary)" }}>
-          <Lock size={15} />
-          Tokens are encrypted at rest inside App Pilot&apos;s SQLite database
-          using your configured server encryption key. Credentials are write-only
-          and never returned to the browser.
+        <div className="ref-accordion-body" style={{ display: "flex", flexDirection: "column", gap: "10px", fontSize: "13px" }}>
+          <label style={{ display: "flex", alignItems: "center", gap: "8px", fontWeight: 600 }}>
+            <input type="radio" checked readOnly />
+            <Lock size={14} color="#166534" />
+            Server environment (.env) — tokens stay on the backend and are never shown in the UI
+          </label>
+          <label title="Not active yet" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", color: "#6b7280", cursor: "not-allowed" }}>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+              <input type="radio" disabled /> Your external vault (HashiCorp Vault / AWS KMS)
+            </span>
+            <NotActiveYetPill />
+          </label>
         </div>
       </details>
 
-      {/* Collapsible 7: Audit logs */}
+      {/* Collapsible 8: Audit logs */}
       <details className="ref-accordion">
         <summary>
           <span>Audit logs</span>
           <ChevronDown size={15} />
         </summary>
-        <div className="ref-accordion-body">
+        <div className="ref-accordion-body" style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+          <label title="Not active yet" style={{ display: "inline-flex", alignItems: "center", gap: "8px", fontSize: "12px", color: "#6b7280", cursor: "not-allowed" }}>
+            <input type="checkbox" disabled /> Stream events to SIEM / Splunk <NotActiveYetPill />
+          </label>
           <AuditSection target={target} refreshTick={refreshTick} />
         </div>
       </details>
@@ -614,30 +770,58 @@ export function Step2ConfigureAndReview({
         <button type="button" className="btn-secondary" onClick={onBack}>
           Back
         </button>
-        <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
-          <button
-            type="button"
-            className="btn-secondary"
-            disabled={saving}
-            onClick={handleSaveOnly}
-          >
-            {saving ? "Saving..." : "Save configuration"}
-          </button>
-          <button
-            type="button"
-            className="ref-btn-primary"
-            onClick={() => setRotationOpen(true)}
-          >
-            <ShieldCheck size={15} /> Activate connector
-          </button>
-        </div>
+
+        {isOwner ? (
+          <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={saving}
+              onClick={handleSaveOnly}
+            >
+              {saving ? "Saving..." : "Save configuration"}
+            </button>
+            <button
+              type="button"
+              className="ref-btn-primary"
+              disabled={!tokenOk}
+              onClick={() => setRotationOpen(true)}
+            >
+              <ShieldCheck size={15} /> Activate connector
+            </button>
+          </div>
+        ) : (
+          <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+            <input
+              type="text"
+              value={reqNote}
+              onChange={(e) => setReqNote(e.target.value)}
+              placeholder="Optional change note for owner"
+              style={{
+                height: "36px",
+                padding: "0 10px",
+                borderRadius: "8px",
+                border: "1px solid var(--border-default)",
+                fontSize: "13px",
+              }}
+            />
+            <button
+              type="button"
+              className="ref-btn-primary"
+              disabled={reqBusy}
+              onClick={handleRequestChange}
+            >
+              <Send size={14} /> {reqBusy ? "Submitting..." : "Request changes"}
+            </button>
+          </div>
+        )}
       </div>
 
-      {/* Rotation Confirmation Dialog */}
+      {/* Rotation & Activation Confirmation Dialog */}
       <ModalDialog
         open={rotationOpen}
         title="Confirm credential policy before activating"
-        subtitle={`Target: ${target}`}
+        subtitle={`Workspace: ${workspaceName} (${target})`}
         onClose={() => setRotationOpen(false)}
         footer={
           <>
@@ -660,10 +844,8 @@ export function Step2ConfigureAndReview({
       >
         <div style={{ display: "flex", flexDirection: "column", gap: "10px", fontSize: "13px", color: "var(--text-secondary)" }}>
           <div>
-            <strong>Token lifecycle:</strong>{" "}
-            {conn?.rotation_enabled
-              ? "Slack 12-hour rotating tokens active (server auto-refresh)."
-              : "Non-expiring token mode (rotation off in Slack)."}
+            <strong>Credential source:</strong> Server <span className="mono">.env</span> Slack
+            token (write-only; never exposed in browser).
           </div>
           <div>
             <strong>Re-authorization reminder:</strong> Every{" "}
@@ -674,14 +856,19 @@ export function Step2ConfigureAndReview({
             <strong>Write ceiling:</strong> {ceiling} ({maxWritesPerHour}/hr
             max writes{paused ? ", paused" : ""}).
           </div>
+          <div style={{ paddingTop: "6px" }}>
+            <button type="button" className="btn-secondary" disabled title="Not active yet">
+              Rotate now <NotActiveYetPill />
+            </button>
+          </div>
         </div>
       </ModalDialog>
 
-      {/* Connecting Checklist Dialog (real backend calls, zero fake timers) */}
+      {/* Connecting Checklist Dialog */}
       <ModalDialog
         open={checklistOpen}
         title="Connecting to Slack..."
-        subtitle="Running server verification and activation checks"
+        subtitle="Verifying .env token, permissions, and activating connector"
         preventClose={checklistBusy}
         onClose={() => setChecklistOpen(false)}
         footer={
@@ -741,7 +928,7 @@ export function Step2ConfigureAndReview({
       <ModalDialog
         open={successOpen}
         title="Slack connector is live"
-        subtitle={`Workspace ${conn?.workspace_name || target} is connected and ready.`}
+        subtitle={`Workspace ${workspaceName} is active and ready.`}
         onClose={() => {
           setSuccessOpen(false);
           onActivated();
@@ -764,7 +951,7 @@ export function Step2ConfigureAndReview({
             <CheckCircle2 size={20} color="#166534" />
             <div style={{ fontSize: "13px", color: "#166534" }}>
               Permissions ({scopes.length} scopes) and write limits (
-              {maxWritesPerHour}/hr, {ceiling}) are active and enforced on the
+              {maxWritesPerHour}/hr, {ceiling}) are saved and enforced on the
               server.
             </div>
           </div>

@@ -56,12 +56,12 @@ const TABS: {
   { id: "permissions", label: "Permissions" },
   { id: "data", label: "Data" },
   { id: "activity", label: "Activity" },
-  { id: "guardrails", label: "Guardrails", disabled: true, badge: "Separate spec" },
+  { id: "guardrails", label: "Guardrails", disabled: true, badge: "Not active yet" },
   {
     id: "vendor-updates",
     label: "Vendor updates",
     disabled: true,
-    badge: "Separate spec",
+    badge: "Not active yet",
   },
   { id: "settings", label: "Settings" },
 ];

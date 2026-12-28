@@ -10,6 +10,7 @@ import {
   ApiError,
   authConfig as fetchAuthConfigApi,
   clearCsrfToken,
+  loginWithKey,
   logout as logoutApi,
   me as fetchMeApi,
   subscribeUnauthorized,
@@ -71,6 +72,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
+  const signIn = useCallback(async (email: string, accessKey: string) => {
+    await loginWithKey({ email, access_key: accessKey });
+    const meRes = await fetchMeApi(undefined, { skipAuthRedirect: true });
+    setMeData(meRes);
+    setBootError(null);
+  }, []);
+
   const signOut = useCallback(async (): Promise<string> => {
     let nextUrl = "/login";
     try {
@@ -93,6 +101,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         authConfigData,
         authReady,
         bootError,
+        signIn,
         signOut,
         retryBoot,
       }}

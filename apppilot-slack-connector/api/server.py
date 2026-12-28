@@ -5,12 +5,11 @@ to the framework (acf) and the App Pilot SQLite database (api/db.py).
 
 Authentication & Authorization:
 - Binds strictly to localhost (127.0.0.1 / ::1). No unauthenticated bypass / open mode.
-- Human users authenticate via server session cookie (Stage c adds OIDC/PKCE login).
-- Automation callers authenticate via named, revocable, hashed service tokens
-  (Authorization: Bearer ap_svc_... or X-Service-Token) limited to configured scopes.
-- Service tokens can NEVER approve or deny requests, and actions are audited under
-  the token's name.
-- Approvals are role-based (`approver` DB role), never bound to fixed people.
+- Human users sign in with their @alias.id work email + an access key from .env
+  (`ACF_OPERATOR_KEY` for operator role; `ACF_OWNER_KEY` or `ACF_APPROVER_KEY` for
+  admin + approver roles) verified against active full members of `slack-sandbox`.
+- Roles come strictly from the key used for each session; same email cannot approve its own request.
+- SSO is off by default and unused.
 """
 from __future__ import annotations
 
@@ -22,12 +21,13 @@ import re
 import secrets
 import sys
 import threading
+import time
 from datetime import datetime, timezone
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, urlparse
 
 import yaml
 
@@ -37,20 +37,170 @@ if str(ROOT) not in sys.path:
 
 from acf.config import open_target  # noqa: E402
 from acf.errors import ACFError, PolicyDenied  # noqa: E402
-from api.auth import OIDCClient, OIDCConfig, sanitize_return_to  # noqa: E402
 from api.db import AppDatabase  # noqa: E402
-from api.security import SESSION_COOKIE_NAME, ensure_localhost  # noqa: E402
+from api.security import SESSION_COOKIE_NAME, ensure_localhost, hash_token  # noqa: E402
 from api.slack_bridge import SlackBridge  # noqa: E402
 from api.slack_catalog import (  # noqa: E402
     DEFAULT_READ_SCOPES,
     SLACK_CAPABILITY_SCOPE_TABLE,
     SLACK_PERMISSION_GROUPS,
-    slack_oauth_config_status,
 )
 
 LOCAL_ORIGIN = re.compile(r"^https?://localhost(:\d+)?$")
 LOCK = threading.Lock()
 RISK_FROM_TIER = {"read": "low", "operator": "medium", "approval": "high", "never": "high"}
+ALLOWED_WORK_EMAIL_DOMAIN = "alias.id"
+
+
+class _LoginRateLimiter:
+    """In-memory sliding-window rate limiter for repeated failed sign-in attempts."""
+
+    def __init__(self, *, max_attempts: int = 5, max_ip_attempts: int = 15, window_seconds: int = 300):
+        self.max_attempts = max_attempts
+        self.max_ip_attempts = max_ip_attempts
+        self.window_seconds = window_seconds
+        self._lock = threading.Lock()
+        self._by_key: dict[tuple[str, str], list[float]] = {}
+        self._by_ip: dict[str, list[float]] = {}
+
+    def _prune(self, bucket: list[float], now: float) -> list[float]:
+        cutoff = now - self.window_seconds
+        return [t for t in bucket if t > cutoff]
+
+    def check_allowed(self, ip: str, email: str) -> int | None:
+        now = time.monotonic()
+        k = (ip, email.strip().lower())
+        with self._lock:
+            pair_hits = self._prune(self._by_key.get(k, []), now)
+            ip_hits = self._prune(self._by_ip.get(ip, []), now)
+            self._by_key[k] = pair_hits
+            self._by_ip[ip] = ip_hits
+            if len(pair_hits) >= self.max_attempts:
+                oldest = pair_hits[0]
+                return max(1, int(self.window_seconds - (now - oldest)))
+            if len(ip_hits) >= self.max_ip_attempts:
+                oldest = ip_hits[0]
+                return max(1, int(self.window_seconds - (now - oldest)))
+        return None
+
+    def record_failure(self, ip: str, email: str) -> None:
+        now = time.monotonic()
+        k = (ip, email.strip().lower())
+        with self._lock:
+            pair_hits = self._prune(self._by_key.get(k, []), now)
+            pair_hits.append(now)
+            self._by_key[k] = pair_hits
+            ip_hits = self._prune(self._by_ip.get(ip, []), now)
+            ip_hits.append(now)
+            self._by_ip[ip] = ip_hits
+
+    def reset(self, ip: str, email: str) -> None:
+        k = (ip, email.strip().lower())
+        with self._lock:
+            self._by_key.pop(k, None)
+
+
+def validate_login_keys_from_env() -> dict[str, Any]:
+    """Inspect .env login keys without exposing or printing any values."""
+    op_key = (os.environ.get("ACF_OPERATOR_KEY") or "").strip()
+    owner_key = (os.environ.get("ACF_OWNER_KEY") or "").strip()
+    approver_key = (os.environ.get("ACF_APPROVER_KEY") or "").strip()
+
+    owner_entries = [
+        (name, val)
+        for name, val in (("ACF_OWNER_KEY", owner_key), ("ACF_APPROVER_KEY", approver_key))
+        if val
+    ]
+    conflict_error: str | None = None
+    if op_key:
+        for kname, oval in owner_entries:
+            if hmac.compare_digest(op_key.encode("utf-8"), oval.encode("utf-8")):
+                conflict_error = (
+                    f"ACF_OPERATOR_KEY equals {kname}; the operator key and owner key must be different"
+                )
+                break
+
+    missing_required: list[str] = []
+    if not op_key:
+        missing_required.append("ACF_OPERATOR_KEY")
+    if not owner_entries:
+        missing_required.append("ACF_OWNER_KEY (or ACF_APPROVER_KEY)")
+
+    missing_named: list[str] = []
+    if not op_key:
+        missing_named.append("ACF_OPERATOR_KEY")
+    if not owner_key:
+        missing_named.append("ACF_OWNER_KEY")
+
+    return {
+        "operator_key": op_key,
+        "owner_keys": [val for _, val in owner_entries],
+        "missing": missing_required,
+        "missing_named": missing_named,
+        "conflict_error": conflict_error,
+        "configured": not missing_required and conflict_error is None,
+    }
+
+
+def verify_slack_member_email(reg: Any, raw_email: str) -> dict[str, str]:
+    """Look up email in slack-sandbox via .env Slack token; allow active full @alias.id members only."""
+    norm = raw_email.strip().lower()
+    if not norm or norm.count("@") != 1:
+        raise ACFError(f"Sign-in requires a valid @{ALLOWED_WORK_EMAIL_DOMAIN} email.", "invalid_credentials")
+    local, domain = norm.split("@", 1)
+    if not local or domain != ALLOWED_WORK_EMAIL_DOMAIN or any(ch.isspace() for ch in norm):
+        raise PolicyDenied(f"Only @{ALLOWED_WORK_EMAIL_DOMAIN} emails may sign in.")
+
+    lookup_target = "slack-sandbox" if "slack-sandbox" in reg.targets else reg.default
+    lookup_api = reg.get(lookup_target)
+    conn = lookup_api.session.connector
+    try:
+        resp = conn._api("users.lookupByEmail", {"email": norm})
+    except ACFError as exc:
+        msg_low = str(exc).lower()
+        if "users_not_found" in msg_low or "not_found" in getattr(exc, "code", ""):
+            raise PolicyDenied(f"That @{ALLOWED_WORK_EMAIL_DOMAIN} email is not in {lookup_target}.") from exc
+        raise ACFError(f"Slack directory lookup failed on {lookup_target}: {exc}", "vendor_error") from exc
+
+    user = resp.get("user") if isinstance(resp, dict) else None
+    if not isinstance(user, dict):
+        raise PolicyDenied(f"User record missing in {lookup_target}.")
+
+    expected_team = str(conn.settings.get("team_id") or "").strip()
+    actual_team = str(user.get("team_id") or "").strip()
+    if expected_team and actual_team and actual_team != expected_team:
+        raise PolicyDenied("External workspace users cannot sign in.")
+
+    if user.get("deleted") or user.get("is_invited_user"):
+        raise PolicyDenied("Slack account is inactive.")
+    if (
+        user.get("is_bot")
+        or user.get("is_app_user")
+        or user.get("is_workflow_bot")
+        or user.get("id") == "USLACKBOT"
+        or user.get("is_restricted")
+        or user.get("is_ultra_restricted")
+        or user.get("is_stranger")
+    ):
+        raise PolicyDenied("Only active full members of the Slack workspace may sign in.")
+
+    profile = user.get("profile") or {}
+    slack_email = str(profile.get("email") or "").strip().lower()
+    if slack_email and (not slack_email.endswith(f"@{ALLOWED_WORK_EMAIL_DOMAIN}") or slack_email != norm):
+        raise PolicyDenied(f"Slack profile email must match your @{ALLOWED_WORK_EMAIL_DOMAIN} email.")
+
+    display_name = (
+        str(profile.get("real_name") or "").strip()
+        or str(profile.get("display_name") or "").strip()
+        or str(user.get("real_name") or "").strip()
+        or str(user.get("name") or "").strip()
+        or local
+    )
+    return {
+        "email": norm,
+        "display_name": display_name,
+        "slack_user_id": str(user.get("id") or ""),
+    }
 
 
 def load_dotenv(path: Path) -> None:
@@ -81,7 +231,7 @@ def abilities(principal: dict[str, Any]) -> dict[str, bool]:
     return {
         "manage_access": "admin" in roles,
         "run_read": bool(roles & {"viewer", "operator", "approver", "admin"}),
-        "run_operator_tier": "operator" in roles,
+        "run_operator_tier": bool(roles & {"operator", "admin"}),
         "request_approval_tier": "operator" in roles,
         "approve": "approver" in roles,
         "pause": bool(roles & {"operator", "admin"}),
@@ -102,7 +252,7 @@ class DbApprovalAuthority:
         self.db = db
         self.org_id = org_id
         self.target = target
-        self._exec_leases: dict[str, str] = {}
+        self._exec_leases: dict[str, tuple[str, list[str]]] = {}
 
     def request(self, capability: str, plan_hash: str, requester: str, summary: str) -> str:
         return secrets.token_hex(8)
@@ -113,20 +263,22 @@ class DbApprovalAuthority:
     def approve(self, request_id: str, approver: str, mfa: bool, *, allow_self: bool = False) -> str | None:
         raise PolicyDenied("approvals must be recorded in apppilot.sqlite")
 
-    def issue_exec_handle(self, request_id: str) -> str:
+    def issue_exec_handle(self, request_id: str, actor_roles: list[str] | None = None) -> str:
         handle = f"dbexec.{secrets.token_urlsafe(24)}"
-        self._exec_leases[handle] = request_id
+        self._exec_leases[handle] = (request_id, list(actor_roles or []))
         return handle
 
     def consume(self, token: str, capability: str, plan_hash: str) -> list[str]:
-        rid = self._exec_leases.pop(token, None)
-        if not rid:
+        entry = self._exec_leases.pop(token, None)
+        if not entry:
             raise PolicyDenied("approval handle is invalid or already used")
+        rid, actor_roles = entry
         _, approvers = self.db.consume_approved_execution(
             org_id=self.org_id,
             request_id=rid,
             capability=capability,
             plan_hash=plan_hash,
+            actor_roles=actor_roles,
         )
         return approvers
 
@@ -256,6 +408,8 @@ class Api:
         apply = bool(body.get("apply"))
         can = abilities(principal)
 
+        key_cfg = validate_login_keys_from_env()
+        has_env_approver = bool(key_cfg["owner_keys"])
         if tier == "read" or not apply:
             if not can["run_read"]:
                 raise PolicyDenied("read permission required")
@@ -265,12 +419,18 @@ class Api:
         elif tier == "approval":
             if not can["request_approval_tier"]:
                 raise PolicyDenied("operator role or request_approval scope required")
-            if self.db.count_role_holders(self.org_id, "approver") == 0:
+            if not has_env_approver and self.db.count_role_holders(self.org_id, "approver") == 0:
                 raise PolicyDenied(
-                    "No user holds the approver role. Ask an admin to assign an approver in Settings > Access."
+                    "No user holds the approver role. Ask an admin to assign an approver or configure ACF_OWNER_KEY."
                 )
 
         spec = self.manifest.capabilities[cap]
+        conn_cfg = self.db.get_connector_connection(self.org_id, self.target)
+        if conn_cfg and conn_cfg.get("status") == "disconnected":
+            raise PolicyDenied(
+                "Slack connector is disconnected in App Pilot. An owner must reconnect it first."
+            )
+
         saved_lim = self.db.get_connector_limits(self.org_id, self.target)
         if saved_lim.get("updated_at") is not None:
             self.session.policy.max_writes_per_hour = int(saved_lim["max_writes_per_hour"])
@@ -278,7 +438,6 @@ class Api:
             if apply and spec.kind == "write" and saved_lim["ceiling"] == "Read only":
                 raise PolicyDenied("connector ceiling is set to Read only")
 
-        conn_cfg = self.db.get_connector_connection(self.org_id, self.target)
         if conn_cfg and apply and spec.kind == "write":
             scopes = set(conn_cfg.get("scopes") or [])
             if cap in ("add_to_group", "remove_from_group") and "usergroups:write" not in scopes:
@@ -314,6 +473,7 @@ class Api:
                 summary=summary,
                 inputs=inputs,
                 request_id=rid,
+                allow_env_approver=has_env_approver,
             )
             self.db.record_audit_event(
                 org_id=self.org_id,
@@ -386,6 +546,7 @@ class Api:
             actor_name=actor_name,
             actor_roles=principal.get("roles") or [],
             decision="approved",
+            decided_via="key_session" if principal.get("key_session") else None,
         )
         self.session.audit.write("approved", connector=self.manifest.id, request_id=request_id, approver=actor_name)
         self.db.record_audit_event(
@@ -418,6 +579,7 @@ class Api:
             actor_name=actor_name,
             actor_roles=principal.get("roles") or [],
             decision="denied",
+            decided_via="key_session" if principal.get("key_session") else None,
         )
         self.session.audit.write(
             "rejected",
@@ -442,19 +604,21 @@ class Api:
     def execute(self, request_id: str, principal: dict[str, Any]) -> dict:
         if principal["type"] != "user" or not principal.get("user_id"):
             raise PolicyDenied("only an authenticated requesting human user may execute an approved request")
-        if "operator" not in set(principal.get("roles") or []):
+        actor_roles = list(principal.get("roles") or [])
+        if "operator" not in set(actor_roles):
             raise PolicyDenied("operator role is required at execution time")
         req = self.db.verify_execution_eligible(
             org_id=self.org_id,
             request_id=request_id,
             actor_user_id=principal["user_id"],
+            actor_roles=actor_roles,
         )
         if req["inputs"] is None:
             raise ACFError(
                 "migrated pre-database request has no stored inputs; please submit a fresh request",
                 "invalid_input",
             )
-        exec_handle = self.approval_authority.issue_exec_handle(request_id)
+        exec_handle = self.approval_authority.issue_exec_handle(request_id, actor_roles)
         res = self.session.executor.run(
             req["capability"],
             req["inputs"],
@@ -705,8 +869,8 @@ class Registry:
         return {"targets": rows}
 
 
-def make_handler(reg: Registry, *, oidc_client: OIDCClient | None = None):
-    oidc = oidc_client or OIDCClient()
+def make_handler(reg: Registry, *, rate_limiter: _LoginRateLimiter | None = None, **_unused):
+    limiter = rate_limiter or _LoginRateLimiter()
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "AppPilotSlackAPI/0.2"
@@ -810,6 +974,7 @@ def make_handler(reg: Registry, *, oidc_client: OIDCClient | None = None):
                         "roles": sess["roles"],
                         "manual_roles": sess["manual_roles"],
                         "group_roles": sess["group_roles"],
+                        "key_session": bool(sess.get("key_session")),
                         "scopes": [],
                         "csrf_token": sess["csrf_token"],
                     }
@@ -855,8 +1020,20 @@ def make_handler(reg: Registry, *, oidc_client: OIDCClient | None = None):
                 raise PolicyDenied("admin role is required")
 
         def _handle_public_auth(self, method: str, path: str, qs: dict[str, str]) -> bool:
+            _ = qs
             if method == "GET" and path == "/api/auth/config":
-                self._send(200, OIDCConfig().public_status())
+                key_cfg = validate_login_keys_from_env()
+                self._send(
+                    200,
+                    {
+                        "mode": "key",
+                        "sso_enabled": False,
+                        "configured": key_cfg["configured"],
+                        "missing": key_cfg["missing"],
+                        "missing_named": key_cfg["missing_named"],
+                        "error": key_cfg["conflict_error"],
+                    },
+                )
                 return True
 
             if method == "POST" and path == "/api/auth/login":
@@ -864,81 +1041,114 @@ def make_handler(reg: Registry, *, oidc_client: OIDCClient | None = None):
                 if origin and not self._is_allowed_origin(origin.rstrip("/")):
                     self._send(403, {"error": "untrusted Origin", "code": "forbidden"})
                     return True
-                cfg = OIDCConfig()
-                missing = cfg.missing_vars()
-                if missing:
+
+                key_cfg = validate_login_keys_from_env()
+                if key_cfg["conflict_error"]:
+                    self._send(500, {"error": key_cfg["conflict_error"], "code": "key_conflict"})
+                    return True
+                if key_cfg["missing"]:
+                    missing_str = ", ".join(key_cfg["missing"])
                     self._send(
                         503,
                         {
-                            "error": f"SSO is not configured; missing: {', '.join(missing)}",
-                            "code": "sso_not_configured",
-                            "missing": missing,
+                            "error": f"Missing required .env variable(s): {missing_str}",
+                            "code": "keys_not_configured",
+                            "missing": key_cfg["missing"],
                         },
                     )
                     return True
+
+                body = self._body()
+                raw_email = str(body.get("email") or "").strip().lower()
+                presented_key = str(body.get("access_key") or "").strip()
+                client_ip = self.client_address[0] if self.client_address else "127.0.0.1"
+
+                retry_after = limiter.check_allowed(client_ip, raw_email)
+                if retry_after is not None:
+                    self.send_response(429)
+                    self._cors()
+                    self.send_header("Retry-After", str(retry_after))
+                    data = json.dumps({
+                        "error": f"Too many failed sign-in attempts. Try again in {retry_after}s.",
+                        "code": "rate_limited",
+                    }).encode("utf-8")
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return True
+
+                session_roles: list[str] | None = None
+                if presented_key and hmac.compare_digest(
+                    presented_key.encode("utf-8"), key_cfg["operator_key"].encode("utf-8")
+                ):
+                    session_roles = ["operator", "viewer"]
+                elif presented_key and any(
+                    hmac.compare_digest(presented_key.encode("utf-8"), oval.encode("utf-8"))
+                    for oval in key_cfg["owner_keys"]
+                ):
+                    session_roles = ["admin", "approver", "viewer"]
+
+                if session_roles is None:
+                    limiter.record_failure(client_ip, raw_email)
+                    self._send(401, {"error": "Invalid work email or access key.", "code": "invalid_credentials"})
+                    return True
+
                 try:
-                    body = self._body()
-                    started = oidc.start_login(
-                        reg.db,
-                        return_to=body.get("return_to"),
-                        login_hint=body.get("login_hint"),
-                    )
-                    self._send(200, started)
+                    member = verify_slack_member_email(reg, raw_email)
+                except PolicyDenied as exc:
+                    limiter.record_failure(client_ip, raw_email)
+                    self._send(403, {"error": str(exc), "code": exc.code})
+                    return True
                 except ACFError as exc:
-                    self._send(400, {"error": str(exc), "code": getattr(exc, "code", "invalid_input")})
+                    limiter.record_failure(client_ip, raw_email)
+                    code = 401 if exc.code == "invalid_credentials" else 502
+                    self._send(code, {"error": str(exc), "code": exc.code})
+                    return True
+
+                limiter.reset(client_ip, raw_email)
+                old_sess = self._cookie_value(SESSION_COOKIE_NAME)
+                if old_sess:
+                    reg.db.revoke_session(old_sess)
+
+                user = reg.db.upsert_verified_key_user(
+                    reg.org_id, member["email"], member["display_name"]
+                )
+                raw_session = secrets.token_urlsafe(32)
+                csrf_token = secrets.token_urlsafe(32)
+                ttl = 8 * 3600
+                reg.db.create_session(
+                    reg.org_id,
+                    user["id"],
+                    hash_token(raw_session),
+                    ttl_seconds=ttl,
+                    csrf_token=csrf_token,
+                    session_roles=session_roles,
+                )
+                reg.db.record_audit_event(
+                    org_id=reg.org_id,
+                    target="auth",
+                    actor=member["email"],
+                    action="key_login",
+                    result="ok",
+                    detail={"roles": session_roles, "slack_user_id": member["slack_user_id"]},
+                )
+                cookie = self._session_cookie_header(raw_session, ttl)
+                self._send(
+                    200,
+                    {
+                        "ok": True,
+                        "email": member["email"],
+                        "display_name": member["display_name"],
+                        "roles": session_roles,
+                        "csrf_token": csrf_token,
+                    },
+                    cookies=[cookie],
+                )
                 return True
 
-            if method == "GET" and path == "/api/auth/login":
-                cfg = OIDCConfig()
-                missing = cfg.missing_vars()
-                if missing:
-                    self._send(
-                        503,
-                        {
-                            "error": f"SSO is not configured; missing: {', '.join(missing)}",
-                            "code": "sso_not_configured",
-                            "missing": missing,
-                        },
-                    )
-                    return True
-                try:
-                    started = oidc.start_login(
-                        reg.db,
-                        return_to=qs.get("return_to"),
-                        login_hint=qs.get("login_hint"),
-                    )
-                    self._redirect(started["authorize_url"])
-                except ACFError as exc:
-                    msg = urlencode({"error": str(exc)})
-                    self._redirect(f"/login?{msg}")
-                return True
-
-            if method == "GET" and path == "/api/auth/callback":
-                if qs.get("error"):
-                    detail = qs.get("error_description") or qs.get("error")
-                    self._redirect(f"/login?{urlencode({'error': detail})}")
-                    return True
-                code_val = qs.get("code") or ""
-                state_val = qs.get("state") or ""
-                if not code_val or not state_val:
-                    self._redirect(f"/login?{urlencode({'error': 'missing OIDC code or state'})}")
-                    return True
-                try:
-                    old_sess = self._cookie_value(SESSION_COOKIE_NAME)
-                    res = oidc.handle_callback(
-                        reg.db,
-                        code=code_val,
-                        state=state_val,
-                        org_id=reg.org_id,
-                        old_raw_session=old_sess,
-                    )
-                    cookie = self._session_cookie_header(res["raw_session"], res["ttl_seconds"])
-                    self._redirect(sanitize_return_to(res["return_to"]), cookies=[cookie])
-                except (PolicyDenied, ACFError) as exc:
-                    self._redirect(f"/login?{urlencode({'error': str(exc)})}")
-                except Exception:
-                    self.log_error("unexpected callback error")
-                    self._redirect(f"/login?{urlencode({'error': 'authentication failed'})}")
+            if method == "GET" and path in ("/api/auth/login", "/api/auth/callback"):
+                self._send(404, {"error": "SSO login is disabled", "code": "sso_disabled"})
                 return True
 
             return False
@@ -963,21 +1173,9 @@ def make_handler(reg: Registry, *, oidc_client: OIDCClient | None = None):
                 if method == "POST" and path == "/api/auth/logout":
                     if principal.get("raw_session"):
                         reg.db.revoke_session(principal["raw_session"])
-                    cfg = OIDCConfig()
-                    logout_url = None
-                    if not cfg.missing_vars():
-                        try:
-                            meta = oidc.discover(cfg)
-                            end_ep = meta.get("end_session_endpoint")
-                            if end_ep:
-                                sep = "&" if "?" in end_ep else "?"
-                                params = urlencode({"post_logout_redirect_uri": cfg.post_logout_redirect_uri})
-                                logout_url = f"{end_ep}{sep}{params}"
-                        except ACFError:
-                            logout_url = None
                     return self._send(
                         200,
-                        {"ok": True, "logout_url": logout_url, "redirect_to": "/login"},
+                        {"ok": True, "logout_url": None, "redirect_to": "/login"},
                         cookies=[self._session_cookie_header("", 0)],
                     )
 
@@ -1099,17 +1297,61 @@ def make_handler(reg: Registry, *, oidc_client: OIDCClient | None = None):
                         if not can["run_read"]:
                             raise PolicyDenied("No access yet, ask an admin")
                         tname = target or reg.default
-                        conn = reg.db.get_connector_connection(org_id, tname)
+                        api_t = reg.get(tname)
+                        ov = api_t.overview()
+                        grants_res = ov["grants"]
+                        db_conn = reg.db.get_connector_connection(org_id, tname)
                         all_conns = reg.db.list_connector_connections(org_id)
                         lim = reg.db.get_connector_limits(org_id, tname)
                         reqs = [
                             r for r in reg.db.list_approval_requests(org_id, target=tname)
                             if r["capability"] == "connector.connect" and r["status"] in ("pending", "approved")
                         ]
+                        token_ok = ov["health"]["status"] != "Unreachable"
+                        if db_conn and db_conn.get("status") == "disconnected":
+                            eff_status = "disconnected"
+                        elif db_conn and db_conn.get("status") == "active":
+                            eff_status = "active"
+                        else:
+                            eff_status = "pending"
+
+                        effective_scopes = (
+                            db_conn["scopes"]
+                            if (db_conn and db_conn.get("scopes"))
+                            else (grants_res.get("granted") or DEFAULT_READ_SCOPES)
+                        )
+                        conn_payload = {
+                            "id": (db_conn or {}).get("id") or f"env_{tname}",
+                            "org_id": org_id,
+                            "app_type": "slack",
+                            "target": tname,
+                            "workspace_id": ov["workspace"].get("team_id"),
+                            "workspace_name": ov["workspace"].get("name") or tname,
+                            "workspace_url": ov["workspace"].get("url"),
+                            "install_mode": (db_conn or {}).get("install_mode") or "consent_workspace",
+                            "credential_storage": "env",
+                            "status": eff_status,
+                            "has_token": token_ok,
+                            "token_expires_at": None,
+                            "rotation_enabled": False,
+                            "last_refreshed_at": None,
+                            "reauth_days": (db_conn or {}).get("reauth_days", 180),
+                            "notify_group": (db_conn or {}).get("notify_group", "IT Admins"),
+                            "scopes": effective_scopes,
+                            "alerts_channel_enabled": bool((db_conn or {}).get("alerts_channel_enabled", False)),
+                            "deactivate_enabled": bool((db_conn or {}).get("deactivate_enabled", False)),
+                            "test_summary": (db_conn or {}).get("test_summary"),
+                            "connected_by_user_id": (db_conn or {}).get("connected_by_user_id"),
+                            "created_at": (db_conn or {}).get("created_at") or time.time(),
+                            "updated_at": (db_conn or {}).get("updated_at") or time.time(),
+                        }
                         return self._send(200, {
                             "target": tname,
-                            "oauth_config": slack_oauth_config_status(),
-                            "connection": conn,
+                            "env_slack_configured": token_ok,
+                            "workspace": ov["workspace"],
+                            "health": ov["health"],
+                            "grants": grants_res,
+                            "connection": conn_payload,
                             "all_connections": all_conns,
                             "limits": lim,
                             "catalog": SLACK_CAPABILITY_SCOPE_TABLE,
@@ -1124,6 +1366,7 @@ def make_handler(reg: Registry, *, oidc_client: OIDCClient | None = None):
                         tname = str(body.get("target") or reg.default).strip()
                         note = str(body.get("reason") or "").strip()
                         summary = f"Connect Slack workspace ({tname})" + (f": {note}" if note else "")
+                        has_env_appr = bool(validate_login_keys_from_env()["owner_keys"])
                         req = reg.db.create_approval_request(
                             org_id=org_id,
                             target=tname,
@@ -1134,13 +1377,14 @@ def make_handler(reg: Registry, *, oidc_client: OIDCClient | None = None):
                             requester_name=principal["name"],
                             summary=summary,
                             inputs={"target": tname, "reason": note},
+                            allow_env_approver=has_env_appr,
                         )
                         reg.db.record_audit_event(
                             org_id=org_id, target=tname, actor=principal["name"],
                             action="connector_requested", capability="connector.connect",
                             event_target=req["id"], result="pending",
                         )
-                        return self._send(200, {"request": req, "message": "Request submitted to approvers."})
+                        return self._send(200, {"request": req, "message": "Request submitted to owner/approvers."})
 
                     if method == "POST" and path == "/api/connectors/slack/config":
                         self._require_admin(principal)
@@ -1184,43 +1428,84 @@ def make_handler(reg: Registry, *, oidc_client: OIDCClient | None = None):
                     if method == "POST" and path == "/api/connectors/slack/test":
                         self._require_admin(principal)
                         tname = str(body.get("target") or reg.default).strip()
-                        oauth_cfg = slack_oauth_config_status()
-                        conn = reg.db.get_connector_connection(org_id, tname)
+                        api_t = reg.get(tname)
+                        ov = api_t.overview()
+                        grants_res = ov["grants"]
+                        ws = ov["workspace"]
+                        token_ok = ov["health"]["status"] != "Unreachable"
+                        scopes_ok = grants_res.get("source") in ("slack", "simulator") and not grants_res.get("error")
                         steps = [
                             {
-                                "id": "oauth_config",
-                                "label": "Check Slack OAuth app configuration",
-                                "ok": oauth_cfg["configured"],
+                                "id": "env_token",
+                                "label": "Verify .env Slack token against workspace (auth.test)",
+                                "ok": token_ok,
                                 "detail": (
-                                    "Slack client configuration present"
-                                    if oauth_cfg["configured"]
-                                    else f"Slack app is not configured (missing: {', '.join(oauth_cfg['missing'])})"
+                                    f"Connected to {ws.get('name') or tname} ({ws.get('team_id') or '-'})"
+                                    if token_ok
+                                    else (ov["health"].get("error") or "Slack auth.test failed")
                                 ),
                             },
                             {
-                                "id": "oauth_token",
-                                "label": "Verify saved Slack OAuth credential",
-                                "ok": bool(conn and conn["has_token"] and conn["status"] == "active"),
+                                "id": "scopes",
+                                "label": "Check granted Slack token scopes",
+                                "ok": bool(scopes_ok),
                                 "detail": (
-                                    "Saved OAuth credential present"
-                                    if (conn and conn["has_token"] and conn["status"] == "active")
-                                    else "No authorized Slack OAuth token stored yet"
+                                    f"{grants_res.get('granted_count') or 0} of "
+                                    f"{grants_res.get('required_count') or 0} scopes granted"
+                                    if grants_res.get("source") != "error"
+                                    else (grants_res.get("error") or "Could not verify Slack scopes")
                                 ),
                             },
                         ]
                         ok_all = all(s["ok"] for s in steps)
-                        return self._send(200, {"ok": ok_all, "steps": steps})
+                        return self._send(200, {
+                            "ok": ok_all,
+                            "steps": steps,
+                            "workspace": ws,
+                            "grants": grants_res,
+                        })
 
                     if method == "POST" and path == "/api/connectors/slack/activate":
                         self._require_admin(principal)
                         tname = str(body.get("target") or reg.default).strip()
-                        conn = reg.db.get_connector_connection(org_id, tname)
-                        if not conn or not conn.get("has_token"):
+                        api_t = reg.get(tname)
+                        ov = api_t.overview()
+                        if ov["health"]["status"] == "Unreachable":
                             raise ACFError(
-                                "Slack OAuth connection has not been authorized yet",
+                                ov["health"].get("error") or "Slack .env token failed auth.test",
                                 "unauthenticated",
                             )
-                        return self._send(200, {"activated": True, "connection": conn})
+                        db_conn = reg.db.get_connector_connection(org_id, tname)
+                        grants_res = ov["grants"]
+                        scopes = (
+                            db_conn["scopes"]
+                            if (db_conn and db_conn.get("scopes"))
+                            else (grants_res.get("granted") or DEFAULT_READ_SCOPES)
+                        )
+                        ws = ov["workspace"]
+                        summary = {
+                            "ok": True,
+                            "steps": [
+                                {
+                                    "id": "env_token",
+                                    "label": "Verified Slack token from .env",
+                                    "ok": True,
+                                    "detail": f"Workspace {ws.get('name') or tname} ({ws.get('team_id') or '-'})",
+                                }
+                            ],
+                        }
+                        activated = reg.db.mark_connector_activated(
+                            org_id,
+                            tname,
+                            workspace_id=ws.get("team_id"),
+                            workspace_name=ws.get("name") or tname,
+                            workspace_url=ws.get("url"),
+                            scopes=scopes,
+                            test_summary=summary,
+                            actor=principal["name"],
+                            connected_by_user_id=principal.get("user_id"),
+                        )
+                        return self._send(200, {"activated": True, "connection": activated})
 
                     if method == "POST" and path == "/api/connectors/slack/disconnect":
                         self._require_admin(principal)
@@ -1339,6 +1624,21 @@ def main() -> int:
         return 2
 
     load_dotenv(ROOT / ".env")
+    key_cfg = validate_login_keys_from_env()
+    if key_cfg["conflict_error"]:
+        print(f"error: {key_cfg['conflict_error']}", file=sys.stderr)
+        return 2
+    if key_cfg["missing"]:
+        print(
+            f"warning: missing required login key variable(s) in .env: {', '.join(key_cfg['missing'])}",
+            file=sys.stderr,
+        )
+    elif key_cfg["missing_named"]:
+        print(
+            f"note: .env uses ACF_APPROVER_KEY (missing variable: {', '.join(key_cfg['missing_named'])})",
+            file=sys.stderr,
+        )
+
     reg = Registry(Path(args.config), args.target)
     reg.db.migrate_legacy_open_approvals(reg.state_dir, list(reg.targets.keys()), org_id=reg.org_id)
     reg.bridge = SlackBridge(reg, LOCK)

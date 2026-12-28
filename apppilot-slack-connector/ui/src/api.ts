@@ -154,9 +154,21 @@ export interface MeResponse {
 }
 
 export interface AuthConfigResponse {
+  mode: "key";
+  sso_enabled: boolean;
   configured: boolean;
   missing: string[];
-  org_name: string;
+  missing_named?: string[];
+  error?: string | null;
+  org_name?: string;
+}
+
+export interface KeyLoginResponse {
+  ok: boolean;
+  email: string;
+  display_name: string;
+  roles: AppRole[];
+  csrf_token: string;
 }
 
 export interface CapabilityInputSchema {
@@ -438,18 +450,19 @@ export function authConfig(): Promise<AuthConfigResponse> {
   });
 }
 
-export function startSsoLogin(body: {
-  return_to?: string;
-  login_hint?: string;
-}): Promise<{ authorize_url: string; state: string; return_to: string }> {
-  return requestJson<{ authorize_url: string; state: string; return_to: string }>(
-    "/auth/login",
-    {
-      method: "POST",
-      body,
-      skipAuthRedirect: true,
-    }
-  );
+export async function loginWithKey(body: {
+  email: string;
+  access_key: string;
+}): Promise<KeyLoginResponse> {
+  const res = await requestJson<KeyLoginResponse>("/auth/login", {
+    method: "POST",
+    body,
+    skipAuthRedirect: true,
+  });
+  if (res.csrf_token) {
+    setCsrfToken(res.csrf_token);
+  }
+  return res;
 }
 
 export async function logout(): Promise<{
@@ -738,7 +751,17 @@ export interface SlackPendingConnectorRequest {
 
 export interface SlackConnectorStateResponse {
   target: string;
-  oauth_config: SlackOAuthConfigStatus;
+  env_slack_configured: boolean;
+  workspace: {
+    team_id: string | null;
+    name?: string | null;
+    url?: string | null;
+  };
+  health: {
+    status: "Healthy" | "Degraded" | "Unreachable";
+    error: string | null;
+  };
+  grants: GrantsInfo;
   connection: SlackConnectionRecord | null;
   all_connections: SlackConnectionRecord[];
   limits: ConnectorLimitsRecord;
@@ -845,11 +868,22 @@ export function saveSlackConfig(
   });
 }
 
+export interface SlackTestResponse {
+  ok: boolean;
+  steps: SlackTestStep[];
+  workspace?: {
+    team_id: string | null;
+    name?: string | null;
+    url?: string | null;
+  };
+  grants?: GrantsInfo;
+}
+
 export function testSlackConnector(
   targetOverride?: string
-): Promise<{ ok: boolean; steps: SlackTestStep[] }> {
+): Promise<SlackTestResponse> {
   const target = targetOverride ?? activeTarget;
-  return requestJson<{ ok: boolean; steps: SlackTestStep[] }>(
+  return requestJson<SlackTestResponse>(
     withTargetQuery("/connectors/slack/test", target),
     {
       method: "POST",

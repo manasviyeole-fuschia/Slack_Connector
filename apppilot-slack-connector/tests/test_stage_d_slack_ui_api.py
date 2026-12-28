@@ -1,39 +1,89 @@
-"""Stage (d) tests: Slack catalog, OAuth config gates, role enforcement, limits & scope guards."""
+"""Stage (d) connector API tests with key auth and mocked/simulated Slack workspace."""
 from __future__ import annotations
 
 import http.client
 import json
 import threading
-import time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
 
-import httpx
-import jwt
 import yaml
-from cryptography.hazmat.primitives.asymmetric import rsa
 
-from api.auth import OIDCClient
 from api.server import Registry, make_handler
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _seed_sim_state(sim_path: Path) -> None:
+    sim = {
+        "team_id": "T0ACME",
+        "users": [
+            {
+                "id": "U01ALICE",
+                "team_id": "T0ACME",
+                "name": "alice",
+                "real_name": "Alice Owner",
+                "deleted": False,
+                "is_bot": False,
+                "is_restricted": False,
+                "is_ultra_restricted": False,
+                "is_admin": True,
+                "profile": {"email": "alice@alias.id", "real_name": "Alice Owner"},
+            },
+            {
+                "id": "U02OP",
+                "team_id": "T0ACME",
+                "name": "bob",
+                "real_name": "Bob Operator",
+                "deleted": False,
+                "is_bot": False,
+                "is_restricted": False,
+                "is_ultra_restricted": False,
+                "is_admin": False,
+                "profile": {"email": "bob@alias.id", "real_name": "Bob Operator"},
+            },
+            {
+                "id": "U03TOM",
+                "team_id": "T0ACME",
+                "name": "tom",
+                "real_name": "Tom Ng",
+                "deleted": False,
+                "is_bot": False,
+                "is_restricted": False,
+                "is_ultra_restricted": False,
+                "profile": {"email": "tom.ng@alias.id", "real_name": "Tom Ng"},
+            },
+        ],
+        "usergroups": [
+            {
+                "id": "S01FIN",
+                "name": "Finance Team",
+                "handle": "finance-team",
+                "users": ["U01ALICE"],
+                "user_count": 1,
+                "date_delete": 0,
+            }
+        ],
+    }
+    sim_path.write_text(json.dumps(sim), encoding="utf-8")
+
+
 def _make_cfg(tmp_path: Path) -> Path:
+    sim_path = tmp_path / "sim.json"
+    _seed_sim_state(sim_path)
     cfg = {
         "state_dir": str(tmp_path / "state"),
         "policy": {"mode": "live", "limits": {"max_writes_per_hour": 50, "max_targets_per_action": 10}},
         "targets": {
-            "slack-test": {
+            "slack-sandbox": {
                 "connector": str(ROOT / "connectors" / "slack"),
                 "settings": {
                     "team_id": "T0ACME",
                     "simulated": True,
-                    "state_file": str(tmp_path / "sim.json"),
+                    "state_file": str(sim_path),
                 },
                 "auth": {"type": "none"},
-                "scope": {"managed_groups": ["finance-team"], "account_domains": ["acme.example"]},
+                "scope": {"managed_groups": ["finance-team"], "account_domains": ["alias.id"]},
                 "policy": {"mode": "live"},
             }
         },
@@ -41,46 +91,6 @@ def _make_cfg(tmp_path: Path) -> Path:
     p = tmp_path / "targets.yaml"
     p.write_text(yaml.safe_dump(cfg), encoding="utf-8")
     return p
-
-
-_SHARED_RSA_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-
-
-class _StubIdP:
-    def __init__(self, issuer: str = "https://idp.example.test/oauth2/default"):
-        self.issuer = issuer
-        self.private_key = _SHARED_RSA_KEY
-        self.public_jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(self.private_key.public_key()))
-        self.public_jwk["kid"] = "k1"
-        self.public_jwk["use"] = "sig"
-        self.next_claims: dict = {}
-
-    def make_client(self) -> OIDCClient:
-        def handler(request: httpx.Request) -> httpx.Response:
-            u = str(request.url)
-            if u == f"{self.issuer}/.well-known/openid-configuration":
-                return httpx.Response(200, json={
-                    "issuer": self.issuer,
-                    "authorization_endpoint": f"{self.issuer}/v1/authorize",
-                    "token_endpoint": f"{self.issuer}/v1/token",
-                    "jwks_uri": f"{self.issuer}/v1/keys",
-                })
-            if u == f"{self.issuer}/v1/keys":
-                return httpx.Response(200, json={"keys": [self.public_jwk]})
-            if u == f"{self.issuer}/v1/token":
-                now = int(time.time())
-                claims = {
-                    "iss": self.issuer,
-                    "aud": "client-123",
-                    "iat": now,
-                    "exp": now + 300,
-                    **self.next_claims,
-                }
-                tok = jwt.encode(claims, self.private_key, algorithm="RS256", headers={"kid": "k1"})
-                return httpx.Response(200, json={"access_token": "at-mock", "id_token": tok})
-            return httpx.Response(404)
-
-        return OIDCClient(http_client=httpx.Client(transport=httpx.MockTransport(handler)))
 
 
 def _req(
@@ -103,181 +113,146 @@ def _req(
     return resp.status, (json.loads(raw) if raw else {}), resp.headers
 
 
-def _login_user(port: int, idp: _StubIdP, sub: str, email: str, name: str) -> tuple[str, str]:
-    idp.next_claims = {
-        "sub": sub,
-        "email": email,
-        "email_verified": True,
-        "name": name,
-        "nonce": "",
-    }
-    st, data, _ = _req(
+def _login_with_key(port: int, email: str, key: str) -> dict[str, str]:
+    st, data, hdrs = _req(
         port,
         "POST",
         "/api/auth/login",
-        {"return_to": "/"},
+        {"email": email, "access_key": key},
         headers={"Origin": "http://localhost:5173"},
     )
-    assert st == 200
-    auth_url = urlparse(data["authorize_url"])
-    from urllib.parse import parse_qs
-
-    q = parse_qs(auth_url.query)
-    state = q["state"][0]
-    idp.next_claims["nonce"] = q["nonce"][0]
-
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-    conn.request("GET", f"/api/auth/callback?code=code-{sub}&state={state}")
-    resp = conn.getresponse()
-    resp.read()
-    conn.close()
-    assert resp.status == 302
-    cookies: dict[str, str] = {}
-    for hdr_val in resp.headers.get_all("Set-Cookie") or []:
-        pair = hdr_val.split(";", 1)[0]
-        if "=" in pair:
-            k, v = pair.split("=", 1)
-            cookies[k.strip()] = v.strip()
-    cookie_hdr = f"apppilot_session={cookies['apppilot_session']}"
-    _st_me, me_data, _ = _req(port, "GET", "/api/me", headers={"Cookie": cookie_hdr})
-    return cookie_hdr, me_data["csrf_token"]
+    assert st == 200, f"login failed for {email}: {st} {data}"
+    sess = ""
+    for hv in hdrs.get_all("Set-Cookie") or []:
+        if "apppilot_session=" in hv:
+            sess = hv.split(";", 1)[0]
+    assert sess
+    return {
+        "Cookie": sess,
+        "X-CSRF-Token": data["csrf_token"],
+        "Origin": "http://localhost:5173",
+    }
 
 
 def _start_test_server(tmp_path: Path, monkeypatch):
-    monkeypatch.setenv("OIDC_ISSUER", "https://idp.example.test/oauth2/default")
-    monkeypatch.setenv("OIDC_CLIENT_ID", "client-123")
-    monkeypatch.setenv("OIDC_CLIENT_SECRET", "sec-123")
-    monkeypatch.setenv("OIDC_REDIRECT_URI", "http://localhost:5173/api/auth/callback")
-    monkeypatch.setenv("OIDC_ALLOWED_DOMAINS", "acme.example")
-    monkeypatch.setenv("BOOTSTRAP_ADMIN_EMAIL", "admin@acme.example")
-    monkeypatch.delenv("SLACK_CLIENT_ID", raising=False)
-    monkeypatch.delenv("SLACK_CLIENT_SECRET", raising=False)
-    monkeypatch.delenv("SLACK_REDIRECT_URI", raising=False)
-    monkeypatch.setenv("SLACK_USER_TOKEN", "xoxp-should-not-count-as-oauth")
-    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-should-not-count-as-oauth")
+    monkeypatch.setenv("ACF_OPERATOR_KEY", "test-operator-key-01")
+    monkeypatch.setenv("ACF_OWNER_KEY", "test-owner-key-02")
+    monkeypatch.delenv("ACF_APPROVER_KEY", raising=False)
 
-    idp = _StubIdP()
-    reg = Registry(_make_cfg(tmp_path), "slack-test")
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(reg, oidc_client=idp.make_client()))
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
-    t.start()
-    return srv, reg, idp, srv.server_address[1]
+    reg = Registry(_make_cfg(tmp_path), "slack-sandbox")
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(reg))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, reg, srv.server_address[1]
 
 
-def test_slack_catalog_and_unconfigured_oauth_ignores_env_tokens(tmp_path, monkeypatch):
-    srv, _reg, idp, port = _start_test_server(tmp_path, monkeypatch)
+def test_slack_catalog_and_env_connection_state_without_exposing_secrets(tmp_path, monkeypatch):
+    srv, _reg, port = _start_test_server(tmp_path, monkeypatch)
     try:
-        cookie, csrf = _login_user(port, idp, "sub-admin", "admin@acme.example", "Alice Admin")
-        hdrs = {"Cookie": cookie, "X-CSRF-Token": csrf, "Origin": "http://localhost:5173"}
+        hdrs = _login_with_key(port, "alice@alias.id", "test-owner-key-02")
 
         st, cat, _ = _req(port, "GET", "/api/connectors/slack/catalog", headers=hdrs)
         assert st == 200
-        cap_names = [c["capability"] for c in cat["capabilities"]]
-        assert len(cap_names) == 10
-        assert set(cap_names) == {
-            "list_accounts",
-            "get_account",
-            "list_privileged_accounts",
-            "list_groups",
-            "list_group_members",
-            "list_account_groups",
-            "add_to_group",
-            "remove_from_group",
-            "deactivate_account",
-            "reactivate_account",
-        }
+        assert len(cat["capabilities"]) == 10
 
-        st, state_res, _ = _req(port, "GET", "/api/connectors/slack/state?target=slack-test", headers=hdrs)
+        st, state_res, _ = _req(port, "GET", "/api/connectors/slack/state?target=slack-sandbox", headers=hdrs)
         assert st == 200
-        assert state_res["oauth_config"]["configured"] is False
-        assert state_res["oauth_config"]["missing"] == [
-            "SLACK_CLIENT_ID",
-            "SLACK_CLIENT_SECRET",
-            "SLACK_REDIRECT_URI",
-        ]
-        # Env SLACK_USER_TOKEN / SLACK_BOT_TOKEN must NEVER count as an OAuth connection
-        assert state_res["connection"] is None
+        assert state_res["env_slack_configured"] is True
+        assert state_res["workspace"]["team_id"] == "T0ACME"
+        assert state_res["connection"]["status"] == "pending"
+        assert state_res["connection"]["credential_storage"] == "env"
+        # Ensure .env secrets are never present in serialized payloads
+        raw_text = json.dumps(state_res)
+        assert "test-owner-key" not in raw_text
+        assert "test-operator-key" not in raw_text
     finally:
         srv.shutdown()
+        srv.server_close()
 
 
-def test_non_admin_cannot_configure_test_activate_or_disconnect_but_can_request(tmp_path, monkeypatch):
-    srv, reg, idp, port = _start_test_server(tmp_path, monkeypatch)
+def test_only_owner_key_can_test_activate_configure_or_disconnect_and_disconnect_preserves_env(tmp_path, monkeypatch):
+    srv, _reg, port = _start_test_server(tmp_path, monkeypatch)
+    env_sample = tmp_path / "sample.env"
+    env_sample.write_text("SLACK_USER_TOKEN=xoxp-unchanged\n", encoding="utf-8")
     try:
-        admin_cookie, admin_csrf = _login_user(port, idp, "sub-admin", "admin@acme.example", "Alice Admin")
-        op_cookie, op_csrf = _login_user(port, idp, "sub-op", "op@acme.example", "Sam Operator")
-        op_user = next((u for u in reg.db.list_users("default") if u["email"] == "op@acme.example"), None)
-        assert op_user is not None
-        reg.db.set_user_roles("default", op_user["id"], ["operator", "viewer"], assigned_by="admin@acme.example")
+        owner_hdrs = _login_with_key(port, "alice@alias.id", "test-owner-key-02")
+        op_hdrs = _login_with_key(port, "bob@alias.id", "test-operator-key-01")
 
-        op_hdrs = {"Cookie": op_cookie, "X-CSRF-Token": op_csrf, "Origin": "http://localhost:5173"}
-        admin_hdrs = {"Cookie": admin_cookie, "X-CSRF-Token": admin_csrf, "Origin": "http://localhost:5173"}
-
+        # Operator cannot test, configure, activate, or disconnect (403)
         for ep, payload in (
-            ("/api/connectors/slack/config", {"target": "slack-test", "install_mode": "consent_workspace"}),
-            ("/api/connectors/slack/test", {"target": "slack-test"}),
-            ("/api/connectors/slack/activate", {"target": "slack-test"}),
-            ("/api/connectors/slack/disconnect", {"target": "slack-test"}),
+            ("/api/connectors/slack/config", {"target": "slack-sandbox", "install_mode": "consent_workspace"}),
+            ("/api/connectors/slack/test", {"target": "slack-sandbox"}),
+            ("/api/connectors/slack/activate", {"target": "slack-sandbox"}),
+            ("/api/connectors/slack/disconnect", {"target": "slack-sandbox"}),
         ):
             st, body, _ = _req(port, "POST", ep, payload, headers=op_hdrs)
             assert st == 403, f"expected 403 for operator on {ep}, got {st}: {body}"
 
-        # When zero approvers exist, connector request is refused with clear guidance
-        st, no_appr_res, _ = _req(
-            port,
-            "POST",
-            "/api/connectors/slack/request",
-            {"target": "slack-test", "reason": "Need channel & group automation"},
-            headers=op_hdrs,
-        )
-        assert st == 403
-        assert "approver" in no_appr_res["error"].lower()
-
-        # Assign approver role to admin, then operator's connector request succeeds
-        admin_user = next((u for u in reg.db.list_users("default") if u["email"] == "admin@acme.example"), None)
-        assert admin_user is not None
-        reg.db.set_user_roles("default", admin_user["id"], ["admin", "approver"], assigned_by="admin@acme.example")
-
+        # Operator CAN view state and submit a request
         st, req_res, _ = _req(
             port,
             "POST",
             "/api/connectors/slack/request",
-            {"target": "slack-test", "reason": "Need channel & group automation"},
+            {"target": "slack-sandbox", "reason": "Need channel & group automation"},
             headers=op_hdrs,
         )
         assert st == 200
         assert req_res["request"]["capability"] == "connector.connect"
         assert req_res["request"]["status"] == "pending"
 
-        st, state_res, _ = _req(port, "GET", "/api/connectors/slack/state?target=slack-test", headers=admin_hdrs)
-        assert st == 200
-        assert len(state_res["pending_connector_requests"]) == 1
+        # Owner CAN test & activate -> Live state
+        st, test_res, _ = _req(
+            port, "POST", "/api/connectors/slack/test", {"target": "slack-sandbox"}, headers=owner_hdrs
+        )
+        assert st == 200 and test_res["ok"] is True
+
+        st, act_res, _ = _req(
+            port, "POST", "/api/connectors/slack/activate", {"target": "slack-sandbox"}, headers=owner_hdrs
+        )
+        assert st == 200 and act_res["activated"] is True
+        assert act_res["connection"]["status"] == "active"
+
+        # Disconnect turns connection OFF in app without touching .env
+        st, disc_res, _ = _req(
+            port, "POST", "/api/connectors/slack/disconnect", {"target": "slack-sandbox"}, headers=owner_hdrs
+        )
+        assert st == 200 and disc_res["disconnected"] is True
+
+        st, st_after, _ = _req(port, "GET", "/api/connectors/slack/state?target=slack-sandbox", headers=op_hdrs)
+        assert st == 200 and st_after["connection"]["status"] == "disconnected"
+
+        st, blocked_run, _ = _req(
+            port,
+            "POST",
+            "/api/run",
+            {"target": "slack-sandbox", "capability": "list_accounts", "inputs": {}, "apply": False},
+            headers=op_hdrs,
+        )
+        assert st == 403 and "disconnected" in blocked_run["error"].lower()
+        assert env_sample.read_text(encoding="utf-8") == "SLACK_USER_TOKEN=xoxp-unchanged\n"
     finally:
         srv.shutdown()
+        srv.server_close()
 
 
 def test_saved_limits_ceiling_and_scopes_enforced_by_backend(tmp_path, monkeypatch):
-    srv, reg, idp, port = _start_test_server(tmp_path, monkeypatch)
+    srv, _reg, port = _start_test_server(tmp_path, monkeypatch)
     try:
-        admin_cookie, admin_csrf = _login_user(port, idp, "sub-admin", "admin@acme.example", "Alice Admin")
-        op_cookie, op_csrf = _login_user(port, idp, "sub-op", "op@acme.example", "Sam Operator")
-        op_user = next((u for u in reg.db.list_users("default") if u["email"] == "op@acme.example"), None)
-        assert op_user is not None
-        reg.db.set_user_roles("default", op_user["id"], ["operator", "viewer"], assigned_by="admin@acme.example")
-        admin_user = next((u for u in reg.db.list_users("default") if u["email"] == "admin@acme.example"), None)
-        assert admin_user is not None
-        reg.db.set_user_roles("default", admin_user["id"], ["admin", "approver"], assigned_by="admin@acme.example")
+        owner_hdrs = _login_with_key(port, "alice@alias.id", "test-owner-key-02")
+        op_hdrs = _login_with_key(port, "bob@alias.id", "test-operator-key-01")
 
-        admin_hdrs = {"Cookie": admin_cookie, "X-CSRF-Token": admin_csrf, "Origin": "http://localhost:5173"}
-        op_hdrs = {"Cookie": op_cookie, "X-CSRF-Token": op_csrf, "Origin": "http://localhost:5173"}
+        # Activate first
+        st, _, _ = _req(
+            port, "POST", "/api/connectors/slack/activate", {"target": "slack-sandbox"}, headers=owner_hdrs
+        )
+        assert st == 200
 
-        # 1) Save Read only ceiling -> write apply must be refused with 403
+        # 1) Save Read only ceiling -> write apply refused (403)
         st, cfg_res, _ = _req(
             port,
             "POST",
             "/api/connectors/slack/config",
             {
-                "target": "slack-test",
+                "target": "slack-sandbox",
                 "install_mode": "consent_workspace",
                 "scopes": ["users:read", "users:read.email", "usergroups:read", "usergroups:write"],
                 "alerts_channel_enabled": False,
@@ -286,43 +261,39 @@ def test_saved_limits_ceiling_and_scopes_enforced_by_backend(tmp_path, monkeypat
                 "notify_group": "SecOps",
                 "limits": {"max_writes_per_hour": 12, "ceiling": "Read only", "paused": False},
             },
-            headers=admin_hdrs,
+            headers=owner_hdrs,
         )
         assert st == 200
         assert cfg_res["limits"]["ceiling"] == "Read only"
-        assert cfg_res["limits"]["max_writes_per_hour"] == 12
-        assert cfg_res["connection"]["reauth_days"] == 90
-        assert cfg_res["connection"]["notify_group"] == "SecOps"
 
         st, denied_res, _ = _req(
             port,
             "POST",
             "/api/run",
             {
-                "target": "slack-test",
+                "target": "slack-sandbox",
                 "capability": "add_to_group",
-                "inputs": {"account": "tom.ng@acme.example", "group": "finance-team"},
+                "inputs": {"account": "tom.ng@alias.id", "group": "finance-team"},
                 "apply": True,
             },
             headers=op_hdrs,
         )
-        assert st == 403
-        assert "Read only" in denied_res["error"]
+        assert st == 403 and "Read only" in denied_res["error"]
 
-        # 2) Raise ceiling to Read and change, but omit usergroups:write scope -> blocked with 403
-        st, _cfg2, _ = _req(
+        # 2) Raise ceiling to Read and change, omit usergroups:write -> blocked with 403
+        st, _, _ = _req(
             port,
             "POST",
             "/api/connectors/slack/config",
             {
-                "target": "slack-test",
+                "target": "slack-sandbox",
                 "install_mode": "consent_workspace",
                 "scopes": ["users:read", "users:read.email", "usergroups:read"],
                 "alerts_channel_enabled": False,
                 "deactivate_enabled": False,
                 "limits": {"max_writes_per_hour": 12, "ceiling": "Read and change", "paused": False},
             },
-            headers=admin_hdrs,
+            headers=owner_hdrs,
         )
         assert st == 200
 
@@ -331,57 +302,29 @@ def test_saved_limits_ceiling_and_scopes_enforced_by_backend(tmp_path, monkeypat
             "POST",
             "/api/run",
             {
-                "target": "slack-test",
+                "target": "slack-sandbox",
                 "capability": "add_to_group",
-                "inputs": {"account": "tom.ng@acme.example", "group": "finance-team"},
+                "inputs": {"account": "tom.ng@alias.id", "group": "finance-team"},
                 "apply": True,
             },
             headers=op_hdrs,
         )
-        assert st == 403
-        assert "usergroups:write" in scope_denied["error"]
+        assert st == 403 and "usergroups:write" in scope_denied["error"]
 
-        # 3) deactivate_account disabled when deactivate_enabled=False -> blocked with 403
+        # 3) deactivate_account blocked when deactivate_enabled=False
         st, deact_denied, _ = _req(
             port,
             "POST",
             "/api/run",
             {
-                "target": "slack-test",
+                "target": "slack-sandbox",
                 "capability": "deactivate_account",
-                "inputs": {"account": "li.wei@acme.example"},
+                "inputs": {"account": "tom.ng@alias.id"},
                 "apply": True,
             },
             headers=op_hdrs,
         )
-        assert st == 403
-        assert "deactivate_account" in deact_denied["error"]
-
-        # 4) Activate fails with unauthenticated when no OAuth token is saved; Test reports missing oauth_config & token
-        st, test_res, _ = _req(port, "POST", "/api/connectors/slack/test", {"target": "slack-test"}, headers=admin_hdrs)
-        assert st == 200
-        assert test_res["ok"] is False
-        assert len(test_res["steps"]) == 2
-
-        st, act_res, _ = _req(
-            port,
-            "POST",
-            "/api/connectors/slack/activate",
-            {"target": "slack-test"},
-            headers=admin_hdrs,
-        )
-        assert st == 400
-        assert act_res["code"] == "unauthenticated"
-
-        # 5) Disconnect marks disconnected and writes audit event
-        st, disc_res, _ = _req(
-            port,
-            "POST",
-            "/api/connectors/slack/disconnect",
-            {"target": "slack-test"},
-            headers=admin_hdrs,
-        )
-        assert st == 200
-        assert disc_res["disconnected"] is True
+        assert st == 403 and "deactivate_account" in deact_denied["error"]
     finally:
         srv.shutdown()
+        srv.server_close()

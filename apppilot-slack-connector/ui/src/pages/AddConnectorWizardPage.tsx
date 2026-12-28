@@ -4,6 +4,7 @@ import { RefreshCw } from "lucide-react";
 import {
   slackState as fetchSlackStateApi,
   type SlackConnectorStateResponse,
+  type SlackTestStep,
 } from "../api";
 import { ErrorBanner } from "../components/ErrorBanner";
 import type { ShellOutletContext } from "../components/Shell";
@@ -39,6 +40,9 @@ export function AddConnectorWizardPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
   const [flowStep, setFlowStep] = useState<FlowStep | null>(null);
+  const [oneClickSteps, setOneClickSteps] = useState<SlackTestStep[] | null>(
+    null
+  );
   const [manualReloadTick, setManualReloadTick] = useState(0);
 
   const loadState = useCallback(() => {
@@ -53,11 +57,7 @@ export function AddConnectorWizardPage() {
         setStateData(res);
         setError(null);
         setFlowStep((prev) => {
-          if (
-            prev === null &&
-            res.connection?.has_token &&
-            res.connection.status === "active"
-          ) {
+          if (prev === null && res.connection?.status === "active") {
             return "live";
           }
           return prev ?? "step1";
@@ -108,7 +108,7 @@ export function AddConnectorWizardPage() {
             >
               {activeStep === "live"
                 ? `Slack connector (${effectiveTarget})`
-                : "Add a Slack connector"}
+                : "Add a connector to Slack"}
             </h1>
             <div style={{ marginTop: "3px", fontSize: "13px", color: "var(--text-secondary)" }}>
               Workspace target: <span className="mono">{effectiveTarget || "-"}</span>
@@ -140,8 +140,15 @@ export function AddConnectorWizardPage() {
           stateData={stateData}
           meData={meData}
           target={effectiveTarget}
-          onChooseOneClick={() => setFlowStep("review")}
-          onChooseManual={() => setFlowStep("manual")}
+          onOneClickTested={(steps) => {
+            setOneClickSteps(steps);
+            setFlowStep("review");
+          }}
+          onChooseManual={() => {
+            setOneClickSteps(null);
+            setFlowStep("manual");
+          }}
+          onViewReviewReadOnly={() => setFlowStep("review")}
           onRequestSubmitted={() => {
             loadState();
             refreshAll();
@@ -153,7 +160,9 @@ export function AddConnectorWizardPage() {
         <Step2ConfigureAndReview
           mode={activeStep === "manual" ? "manual" : "review"}
           stateData={stateData}
+          meData={meData}
           target={effectiveTarget}
+          initialTestSteps={oneClickSteps}
           refreshTick={refreshTick}
           onBack={() => setFlowStep("step1")}
           onSaved={() => {

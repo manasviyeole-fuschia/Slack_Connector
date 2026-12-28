@@ -6,6 +6,7 @@ export interface AuthContextValue {
   authConfigData: AuthConfigResponse | null;
   authReady: boolean;
   bootError: unknown;
+  signIn: (email: string, accessKey: string) => Promise<void>;
   signOut: () => Promise<string>;
   retryBoot: () => void;
 }

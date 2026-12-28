@@ -1,42 +1,32 @@
-import { Fragment, useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Link,
-  NavLink,
   Outlet,
   useLocation,
   useNavigate,
-  useParams,
   useSearchParams,
 } from "react-router-dom";
 import {
-  BookOpen,
-  Bot,
-  ChevronDown,
+  Activity,
   ChevronRight,
-  CircleCheck,
-  Columns3,
-  FolderKanban,
-  Gauge,
-  GitBranch,
-  HelpCircle,
-  Layers,
-  List,
-  Lock,
+  LayoutDashboard,
+  ListChecks,
   LogOut,
-  PanelLeft,
-  Search,
-  Server,
-  Shield,
-  Sparkles,
-  Users,
-  Workflow,
+  Menu,
+  Plug,
+  PlusCircle,
+  Puzzle,
+  ScrollText,
+  Settings,
+  ShieldAlert,
+  X,
 } from "lucide-react";
 import {
-  getActiveTarget,
   getHostFromUrl,
-  overview,
-  setActiveTarget,
-  targets,
+  overview as fetchOverviewApi,
+  setActiveTarget as storeActiveTarget,
+  targets as fetchTargetsApi,
+  type AppRole,
   type MeResponse,
   type OverviewResponse,
   type TargetSummary,
@@ -47,753 +37,643 @@ import { useAuth } from "./authStore";
 export interface ShellOutletContext {
   activeTarget: string;
   targetsList: TargetSummary[];
-  overviewData: OverviewResponse | null;
-  overviewError: unknown;
   meData: MeResponse | null;
+  overviewData: OverviewResponse | null;
   refreshTick: number;
   refreshAll: () => void;
 }
 
-const DISABLED_TOOLTIP = "Not part of this POC";
-
-const KANBAN_CHILDREN = [
-  { label: "AuthN/Z", icon: Lock },
-  { label: "Federation", icon: GitBranch },
-  { label: "Directories", icon: Users },
-  { label: "Governance", icon: Shield },
-  { label: "NHI/Agents", icon: Bot },
-  { label: "Security", icon: Shield },
-  { label: "Helpdesk", icon: HelpCircle },
-];
-
-function getInitials(name: string): string {
-  const parts = name.trim().split(/[\s._-]+/).filter(Boolean);
-  if (parts.length === 0) return "U";
-  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
-  return (parts[0][0] + parts[1][0]).toUpperCase();
+function getInitials(name?: string | null): string {
+  const clean = (name ?? "").trim();
+  if (!clean) return "LU";
+  const parts = clean.split(/[\s._-]+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+  }
+  return clean.slice(0, 2).toUpperCase();
 }
 
-function formatRolesLabel(roles: MeResponse["roles"] | undefined): string {
-  if (!roles || roles.length === 0) return "No roles";
-  return roles.map((r) => r.charAt(0).toUpperCase() + r.slice(1)).join(", ");
+function getPrimaryRoleBadge(roles?: AppRole[]): {
+  label: string;
+  className: string;
+} {
+  if (!roles || roles.length === 0) {
+    return { label: "No role", className: "badge badge-grey" };
+  }
+  if (roles.includes("admin")) {
+    return { label: "Admin", className: "badge badge-blue" };
+  }
+  if (roles.includes("approver")) {
+    return { label: "Approver", className: "badge badge-amber" };
+  }
+  if (roles.includes("operator")) {
+    return { label: "Operator", className: "badge badge-grey" };
+  }
+  return { label: "Viewer", className: "badge badge-grey" };
+}
+
+function computeBreadcrumb(
+  pathname: string,
+  activeTarget: string
+): { label: string; to?: string }[] {
+  const crumbs: { label: string; to?: string }[] = [{ label: "Home", to: "/" }];
+  if (pathname === "/" || pathname === "") {
+    crumbs.push({ label: "Dashboard" });
+    return crumbs;
+  }
+  if (pathname === "/connectors") {
+    crumbs.push({ label: "Connectors" });
+    return crumbs;
+  }
+  if (pathname === "/connectors/new" || pathname === "/connectors/slack/connect") {
+    crumbs.push({ label: "Connectors", to: "/connectors" });
+    crumbs.push({ label: "Slack", to: "/connectors" });
+    crumbs.push({ label: "Add a connector" });
+    return crumbs;
+  }
+  if (pathname.startsWith("/connectors/slack")) {
+    crumbs.push({ label: "Connectors", to: "/connectors" });
+    crumbs.push({ label: "Slack", to: "/connectors" });
+    crumbs.push({ label: activeTarget || "Workspace" });
+    return crumbs;
+  }
+  if (pathname === "/approvals") {
+    crumbs.push({ label: "Approvals" });
+    return crumbs;
+  }
+  if (pathname === "/capabilities") {
+    crumbs.push({ label: "Capabilities" });
+    return crumbs;
+  }
+  if (pathname === "/operations") {
+    crumbs.push({ label: "Operations" });
+    return crumbs;
+  }
+  if (pathname === "/audit") {
+    crumbs.push({ label: "Audit" });
+    return crumbs;
+  }
+  if (pathname === "/settings/access") {
+    crumbs.push({ label: "Settings" });
+    crumbs.push({ label: "Access" });
+    return crumbs;
+  }
+  crumbs.push({ label: "Slack Connector" });
+  return crumbs;
 }
 
 export function Shell() {
-  const { target: routeTarget } = useParams<{ target?: string }>();
-  const [searchParams, setSearchParams] = useSearchParams();
   const location = useLocation();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { meData, signOut } = useAuth();
 
-  const urlTarget = routeTarget || searchParams.get("target") || "";
-  const [selectedTarget, setSelectedTarget] = useState<string>(() => {
-    const initial = urlTarget || getActiveTarget();
-    if (initial) setActiveTarget(initial);
-    return initial;
-  });
-  const activeTargetState = urlTarget || selectedTarget;
-
   const [targetsList, setTargetsList] = useState<TargetSummary[]>([]);
+  const [activeTarget, setActiveTargetState] = useState<string>("");
   const [overviewData, setOverviewData] = useState<OverviewResponse | null>(
     null
   );
-  const [overviewError, setOverviewError] = useState<unknown>(null);
-  const [kanbanOpen, setKanbanOpen] = useState(true);
   const [refreshTick, setRefreshTick] = useState(0);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  const refreshAll = useCallback(() => {
-    setRefreshTick((n) => n + 1);
-  }, []);
+  const isAdmin = Boolean(meData?.roles?.includes("admin"));
 
-  useEffect(() => {
-    if (activeTargetState) {
-      setActiveTarget(activeTargetState);
-    }
-  }, [activeTargetState]);
+  const refreshAll = () => setRefreshTick((t) => t + 1);
+  const closeMobileMenu = () => setMobileMenuOpen(false);
 
   useEffect(() => {
     let active = true;
-    targets(activeTargetState || undefined)
-      .then((tList) => {
+    fetchTargetsApi()
+      .then((list) => {
         if (!active) return;
-        setTargetsList(tList);
-
-        if (!activeTargetState) {
-          const def = tList.find((t) => t.active)?.name ?? tList[0]?.name ?? "";
-          if (def) {
-            setActiveTarget(def);
-            setSelectedTarget(def);
-            if (!routeTarget) {
-              const next = new URLSearchParams(searchParams);
-              next.set("target", def);
-              setSearchParams(next, { replace: true });
-            }
+        setTargetsList(list);
+        const paramTarget = searchParams.get("target") || "";
+        const matchParam = list.find((t) => t.name === paramTarget);
+        const matchActive = list.find((t) => t.active);
+        const chosen =
+          matchParam?.name ?? matchActive?.name ?? list[0]?.name ?? "";
+        if (chosen) {
+          storeActiveTarget(chosen);
+          setActiveTargetState(chosen);
+          if (!paramTarget) {
+            const next = new URLSearchParams(searchParams);
+            next.set("target", chosen);
+            setSearchParams(next, { replace: true });
           }
         }
       })
       .catch(() => {
         if (!active) return;
+        setTargetsList([]);
       });
     return () => {
       active = false;
     };
-  }, [activeTargetState, refreshTick, routeTarget, searchParams, setSearchParams]);
+  }, [searchParams, setSearchParams]);
 
   useEffect(() => {
+    if (!activeTarget) return;
     let active = true;
-    overview(activeTargetState || undefined)
-      .then((res) => {
+    fetchOverviewApi(activeTarget)
+      .then((ov) => {
         if (!active) return;
-        setOverviewData(res);
-        setOverviewError(null);
+        setOverviewData(ov);
       })
-      .catch((err) => {
+      .catch(() => {
         if (!active) return;
         setOverviewData(null);
-        setOverviewError(err);
       });
     return () => {
       active = false;
     };
-  }, [activeTargetState, refreshTick]);
+  }, [activeTarget, refreshTick]);
 
-  const effectiveTarget =
-    activeTargetState ||
-    overviewData?.target ||
-    targetsList.find((t) => t.active)?.name ||
-    targetsList[0]?.name ||
-    "";
-
-  const handleTargetChange = (nextTarget: string) => {
-    setActiveTarget(nextTarget);
-    setSelectedTarget(nextTarget);
+  const handleSelectTarget = (nextTarget: string) => {
+    storeActiveTarget(nextTarget);
+    setActiveTargetState(nextTarget);
+    const next = new URLSearchParams(searchParams);
+    next.set("target", nextTarget);
+    setSearchParams(next, { replace: true });
     if (location.pathname.startsWith("/connectors/slack/")) {
-      const segments = location.pathname.split("/");
-      const tabPart = segments[4] ? `/${segments[4]}` : "";
-      navigate(`/connectors/slack/${encodeURIComponent(nextTarget)}${tabPart}`);
-    } else {
-      const next = new URLSearchParams(searchParams);
-      next.set("target", nextTarget);
-      setSearchParams(next);
+      const parts = location.pathname.split("/").filter(Boolean);
+      const sub = parts[3] ? `/${parts[3]}` : "";
+      if (parts[2] && parts[2] !== "connect") {
+        navigate(`/connectors/slack/${encodeURIComponent(nextTarget)}${sub}`);
+      }
     }
+    refreshAll();
   };
 
   const handleSignOut = async () => {
     const nextUrl = await signOut();
-    if (nextUrl.startsWith("http://") || nextUrl.startsWith("https://")) {
+    if (nextUrl && nextUrl.startsWith("http")) {
       window.location.assign(nextUrl);
       return;
     }
-    navigate("/login", { replace: true });
+    navigate(nextUrl || "/login", { replace: true });
   };
 
-  const workspaceName =
-    overviewData?.workspace.name || effectiveTarget || "Slack";
-  const workspaceDomain =
+  const workspaceTitle =
+    overviewData?.workspace.name?.trim() || activeTarget || BRANDING.name;
+  const workspaceHost =
     getHostFromUrl(overviewData?.workspace.url) ||
     overviewData?.workspace.team_id ||
-    targetsList.find((t) => t.name === effectiveTarget)?.team_id ||
-    "";
-
-  const backend = overviewData?.backend;
-  const isLive = backend === "live";
-  const isSimulated = backend === "simulated";
-  const footerDotColor = isLive
-    ? "#d97706"
-    : isSimulated
-      ? "#16a34a"
-      : "#dc2626";
-  const footerLabel = isLive
-    ? "LIVE SLACK"
-    : isSimulated
-      ? "simulated"
-      : overviewError
-        ? "unreachable"
-        : "connecting…";
-
-  const breadcrumbs: { label: string; to?: string }[] = [
-    { label: "Home", to: "/" },
-  ];
-  if (location.pathname === "/") {
-    breadcrumbs.push({ label: "Dashboard" });
-  } else if (location.pathname === "/connectors") {
-    breadcrumbs.push({ label: "Connectors" }, { label: "Slack" });
-  } else if (location.pathname === "/connectors/new") {
-    breadcrumbs.push(
-      { label: "Connectors", to: "/connectors" },
-      { label: "Slack", to: "/connectors" },
-      { label: "Add a connector" }
-    );
-  } else if (location.pathname.startsWith("/connectors/slack/")) {
-    breadcrumbs.push(
-      { label: "Connectors", to: "/connectors" },
-      { label: "Slack", to: "/connectors" },
-      { label: overviewData?.title || `Slack - ${effectiveTarget}` }
-    );
-  } else if (location.pathname === "/approvals") {
-    breadcrumbs.push({ label: "Approvals" });
-  } else if (location.pathname === "/operations") {
-    breadcrumbs.push({ label: "Operations" });
-  } else if (location.pathname === "/audit") {
-    breadcrumbs.push({ label: "Audit" });
-  }
-
-  const userName = meData?.display_name || meData?.email || meData?.name || "Signed-in user";
-  const roleLabel = formatRolesLabel(meData?.roles);
-  const roleBadgeClass =
-    meData?.roles?.includes("admin") || meData?.roles?.includes("approver")
-      ? "badge badge-blue"
-      : "badge badge-grey";
+    "Not connected";
   const pendingCount = overviewData?.pending_approvals ?? 0;
+  const isSimulated = overviewData?.backend !== "live";
+  const roleBadge = getPrimaryRoleBadge(meData?.roles);
+  const breadcrumbs = computeBreadcrumb(location.pathname, activeTarget);
+
+  const navLinkStyle = (active: boolean): React.CSSProperties => ({
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: "10px",
+    padding: "7px 10px",
+    borderRadius: "6px",
+    fontSize: "13px",
+    fontWeight: active ? 600 : 500,
+    color: active ? "#111827" : "#4b5563",
+    backgroundColor: active ? "#e5e7eb" : "transparent",
+    textDecoration: "none",
+  });
+
+  const sectionLabelStyle: React.CSSProperties = {
+    fontSize: "11px",
+    fontWeight: 600,
+    letterSpacing: "0.06em",
+    textTransform: "uppercase",
+    color: "#6b7280",
+    padding: "14px 10px 6px",
+  };
+
+  const connectorsActive = location.pathname.startsWith("/connectors");
 
   return (
-    <div className="shell-root">
-      <aside className="shell-sidebar">
-        <div>
-          {/* Workspace Header */}
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: "8px",
-              padding: "12px 12px 10px 12px",
-              borderBottom: "1px solid var(--border-default)",
-            }}
+    <div className="app-shell-grid">
+      {/* Far-left 56px icon rail */}
+      <nav className="app-rail" aria-label="Primary rail">
+        <Link
+          to="/"
+          title={BRANDING.name}
+          className="app-rail-btn"
+          style={{
+            backgroundColor: "var(--ref-primary)",
+            color: "#ffffff",
+            fontWeight: 700,
+            fontSize: "13px",
+          }}
+        >
+          {getInitials(BRANDING.name)}
+        </Link>
+        <Link
+          to="/"
+          aria-label="Dashboard"
+          title="Dashboard"
+          className={`app-rail-btn ${location.pathname === "/" ? "app-rail-btn-active" : ""}`}
+        >
+          <LayoutDashboard size={18} />
+        </Link>
+        <Link
+          to="/connectors"
+          aria-label="Connectors"
+          title="Connectors"
+          className={`app-rail-btn ${connectorsActive ? "app-rail-btn-active" : ""}`}
+        >
+          <Plug size={18} />
+        </Link>
+        <Link
+          to="/approvals"
+          aria-label="Needs Human Attention"
+          title="Needs Human Attention"
+          className={`app-rail-btn ${location.pathname === "/approvals" ? "app-rail-btn-active" : ""}`}
+        >
+          <ShieldAlert size={18} />
+        </Link>
+        <Link
+          to="/operations"
+          aria-label="Operations"
+          title="Operations"
+          className={`app-rail-btn ${location.pathname === "/operations" ? "app-rail-btn-active" : ""}`}
+        >
+          <Activity size={18} />
+        </Link>
+        {isAdmin && (
+          <Link
+            to="/settings/access"
+            aria-label="Settings & Access"
+            title="Settings & Access"
+            className={`app-rail-btn ${location.pathname === "/settings/access" ? "app-rail-btn-active" : ""}`}
+            style={{ marginTop: "auto" }}
           >
+            <Settings size={18} />
+          </Link>
+        )}
+      </nav>
+
+      {/* 260px Workspace Sidebar */}
+      <aside
+        className={`app-sidebar ${mobileMenuOpen ? "mobile-open" : ""}`}
+        aria-label="Workspace navigation"
+      >
+        {/* Top workspace block */}
+        <div
+          style={{
+            padding: "14px 14px 12px",
+            borderBottom: "1px solid var(--border-default)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "10px",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: "10px", minWidth: 0 }}>
             <div
               style={{
+                width: "32px",
+                height: "32px",
+                borderRadius: "8px",
+                backgroundColor: "var(--ref-primary)",
+                color: "#ffffff",
                 display: "flex",
                 alignItems: "center",
-                gap: "8px",
-                minWidth: 0,
+                justifyContent: "center",
+                fontWeight: 700,
+                fontSize: "13px",
+                flexShrink: 0,
               }}
             >
+              {getInitials(workspaceTitle)}
+            </div>
+            <div style={{ minWidth: 0 }}>
               <div
                 style={{
-                  width: "30px",
-                  height: "30px",
-                  minWidth: "30px",
-                  borderRadius: "7px",
-                  backgroundColor: "var(--color-primary)",
-                  color: "#ffffff",
                   fontSize: "13px",
                   fontWeight: 700,
-                  display: "inline-flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                {workspaceName.slice(0, 1).toUpperCase()}
-              </div>
-              <div className="sidebar-hide-sm" style={{ minWidth: 0 }}>
-                <div
-                  style={{
-                    fontSize: "13px",
-                    fontWeight: 600,
-                    color: "var(--text-primary)",
-                    whiteSpace: "nowrap",
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                  }}
-                >
-                  {workspaceName}
-                </div>
-                {workspaceDomain && (
-                  <div
-                    style={{
-                      fontSize: "11px",
-                      color: "var(--text-muted)",
-                      whiteSpace: "nowrap",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                    }}
-                  >
-                    {workspaceDomain}
-                  </div>
-                )}
-              </div>
-            </div>
-            <PanelLeft
-              size={15}
-              color="var(--text-faint)"
-              className="sidebar-hide-sm"
-            />
-          </div>
-
-          {/* HOME */}
-          <div className="sidebar-section-label sidebar-hide-sm">HOME</div>
-          <NavLink
-            to="/"
-            end
-            title="Dashboard"
-            className={({ isActive }) =>
-              `sidebar-item${isActive ? " sidebar-item-active" : ""}`
-            }
-          >
-            <span
-              style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}
-            >
-              <Gauge size={15} />
-              <span className="sidebar-hide-sm">Dashboard</span>
-            </span>
-          </NavLink>
-          <NavLink
-            to="/connectors"
-            end
-            title="Connectors"
-            className={({ isActive }) =>
-              `sidebar-item${
-                isActive || location.pathname.startsWith("/connectors")
-                  ? " sidebar-item-active"
-                  : ""
-              }`
-            }
-          >
-            <span
-              style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}
-            >
-              <Layers size={15} />
-              <span className="sidebar-hide-sm">Connectors</span>
-            </span>
-          </NavLink>
-          <button
-            type="button"
-            disabled
-            title={DISABLED_TOOLTIP}
-            className="sidebar-item sidebar-item-disabled"
-          >
-            <span
-              style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}
-            >
-              <Search size={15} />
-              <span className="sidebar-hide-sm">Search</span>
-            </span>
-          </button>
-
-          {/* WORKBENCH */}
-          <div className="sidebar-section-label sidebar-hide-sm">WORKBENCH</div>
-          <button
-            type="button"
-            onClick={() => setKanbanOpen((v) => !v)}
-            className="sidebar-item"
-            aria-expanded={kanbanOpen}
-          >
-            <span
-              style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}
-            >
-              <Columns3 size={15} />
-              <span className="sidebar-hide-sm">Kanban</span>
-            </span>
-            {kanbanOpen ? (
-              <ChevronDown size={14} className="sidebar-hide-sm" />
-            ) : (
-              <ChevronRight size={14} className="sidebar-hide-sm" />
-            )}
-          </button>
-
-          {kanbanOpen &&
-            KANBAN_CHILDREN.map(({ label, icon: Icon }) => (
-              <button
-                key={label}
-                type="button"
-                disabled
-                title={DISABLED_TOOLTIP}
-                className="sidebar-item sidebar-item-child sidebar-item-disabled"
-              >
-                <span
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: "8px",
-                  }}
-                >
-                  <Icon size={14} />
-                  <span className="sidebar-hide-sm">{label}</span>
-                </span>
-              </button>
-            ))}
-
-          <NavLink
-            to="/approvals"
-            title="Needs Human Attention"
-            className={({ isActive }) =>
-              `sidebar-item${isActive ? " sidebar-item-active" : ""}`
-            }
-          >
-            <span
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "8px",
-                minWidth: 0,
-              }}
-            >
-              <CircleCheck size={15} style={{ flexShrink: 0 }} />
-              <span
-                className="sidebar-hide-sm"
-                style={{
-                  whiteSpace: "nowrap",
+                  color: "#111827",
                   overflow: "hidden",
                   textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
                 }}
               >
-                Needs Human Attention
-              </span>
-            </span>
-            {pendingCount > 0 && (
-              <span className="badge badge-amber sidebar-hide-sm">
-                {pendingCount}
-              </span>
-            )}
-          </NavLink>
-
-          <NavLink
-            to={
-              effectiveTarget
-                ? `/connectors/slack/${encodeURIComponent(effectiveTarget)}/activity`
-                : "/operations"
-            }
-            title="All"
-            className={({ isActive }) =>
-              `sidebar-item${
-                isActive ||
-                location.pathname.endsWith("/activity") ||
-                location.pathname === "/operations" ||
-                location.pathname === "/audit"
-                  ? " sidebar-item-active"
-                  : ""
-              }`
-            }
-          >
-            <span
-              style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}
+                {workspaceTitle}
+              </div>
+              <div
+                className="mono"
+                style={{
+                  fontSize: "11px",
+                  color: "#6b7280",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {workspaceHost}
+              </div>
+            </div>
+          </div>
+          {mobileMenuOpen && (
+            <button
+              type="button"
+              className="btn-secondary"
+              aria-label="Close navigation menu"
+              style={{ width: "30px", height: "30px", padding: 0 }}
+              onClick={() => setMobileMenuOpen(false)}
             >
-              <List size={15} />
-              <span className="sidebar-hide-sm">All</span>
-            </span>
-          </NavLink>
-
-          {/* AGENTS */}
-          <div className="sidebar-section-label sidebar-hide-sm">AGENTS</div>
-          <button
-            type="button"
-            disabled
-            title={DISABLED_TOOLTIP}
-            className="sidebar-item sidebar-item-disabled"
-          >
-            <span
-              style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}
-            >
-              <Bot size={15} />
-              <span className="sidebar-hide-sm">{`${BRANDING.name} Agents`}</span>
-            </span>
-          </button>
-          <button
-            type="button"
-            disabled
-            title={DISABLED_TOOLTIP}
-            className="sidebar-item sidebar-item-disabled"
-          >
-            <span
-              style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}
-            >
-              <Sparkles size={15} />
-              <span className="sidebar-hide-sm">Agent Builder</span>
-            </span>
-          </button>
-          <button
-            type="button"
-            disabled
-            title={DISABLED_TOOLTIP}
-            className="sidebar-item sidebar-item-disabled"
-          >
-            <span
-              style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}
-            >
-              <Workflow size={15} />
-              <span className="sidebar-hide-sm">Workflows</span>
-            </span>
-          </button>
-
-          {/* PROJECTS */}
-          <div className="sidebar-section-label sidebar-hide-sm">PROJECTS</div>
-          <button
-            type="button"
-            disabled
-            title={DISABLED_TOOLTIP}
-            className="sidebar-item sidebar-item-disabled"
-          >
-            <span
-              style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}
-            >
-              <FolderKanban size={15} />
-              <span className="sidebar-hide-sm">All Projects</span>
-            </span>
-          </button>
-
-          {/* KNOWLEDGE */}
-          <div className="sidebar-section-label sidebar-hide-sm">KNOWLEDGE</div>
-          <button
-            type="button"
-            disabled
-            title={DISABLED_TOOLTIP}
-            className="sidebar-item sidebar-item-disabled"
-          >
-            <span
-              style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}
-            >
-              <BookOpen size={15} />
-              <span className="sidebar-hide-sm">Institutional Knowledge</span>
-            </span>
-          </button>
+              <X size={16} />
+            </button>
+          )}
         </div>
 
-        {/* Bottom Footer + User Chip */}
-        <div>
-          <div
-            style={{
-              borderTop: "1px solid var(--border-default)",
-              padding: "8px 12px",
-              display: "flex",
-              alignItems: "center",
-              gap: "8px",
-              fontSize: "12px",
-            }}
-            title={`Backend: ${footerLabel}`}
+        <nav style={{ padding: "8px 10px", flex: 1, overflowY: "auto" }}>
+          <div style={sectionLabelStyle}>Home</div>
+          <Link to="/" onClick={closeMobileMenu} style={navLinkStyle(location.pathname === "/")}>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+              <LayoutDashboard size={15} /> Dashboard
+            </span>
+          </Link>
+          <Link
+            to="/connectors"
+            onClick={closeMobileMenu}
+            style={navLinkStyle(location.pathname === "/connectors")}
           >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+              <Plug size={15} /> Connectors
+            </span>
+          </Link>
+          <Link
+            to="/connectors/slack/connect"
+            onClick={closeMobileMenu}
+            style={navLinkStyle(
+              location.pathname === "/connectors/slack/connect" ||
+                location.pathname === "/connectors/new"
+            )}
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+              <PlusCircle size={15} /> Add Slack connector
+            </span>
+          </Link>
+
+          <div style={sectionLabelStyle}>Workbench</div>
+          <Link
+            to="/approvals"
+            onClick={closeMobileMenu}
+            style={navLinkStyle(location.pathname === "/approvals")}
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+              <ShieldAlert size={15} /> Needs Human Attention
+            </span>
+            {pendingCount > 0 && (
+              <span className="badge badge-amber">{pendingCount}</span>
+            )}
+          </Link>
+          <Link
+            to="/capabilities"
+            onClick={closeMobileMenu}
+            style={navLinkStyle(location.pathname === "/capabilities")}
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+              <Puzzle size={15} /> Capabilities
+            </span>
+          </Link>
+          <Link
+            to="/operations"
+            onClick={closeMobileMenu}
+            style={navLinkStyle(location.pathname === "/operations")}
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+              <ListChecks size={15} /> Operations
+            </span>
+          </Link>
+          <Link to="/audit" onClick={closeMobileMenu} style={navLinkStyle(location.pathname === "/audit")}>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+              <ScrollText size={15} /> Audit
+            </span>
+          </Link>
+
+          {isAdmin && (
+            <>
+              <div style={sectionLabelStyle}>Settings</div>
+              <Link
+                to="/settings/access"
+                onClick={closeMobileMenu}
+                style={navLinkStyle(location.pathname === "/settings/access")}
+              >
+                <span
+                  style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}
+                >
+                  <Settings size={15} /> Access
+                </span>
+              </Link>
+            </>
+          )}
+        </nav>
+
+        {/* Sidebar Footer: backend badge + signed-in user */}
+        <div
+          style={{
+            padding: "12px 14px",
+            borderTop: "1px solid var(--border-default)",
+            display: "flex",
+            flexDirection: "column",
+            gap: "10px",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
             <span
               style={{
                 width: "8px",
                 height: "8px",
-                minWidth: "8px",
-                borderRadius: "9999px",
-                backgroundColor: footerDotColor,
+                borderRadius: "999px",
+                backgroundColor: isSimulated ? "#22c55e" : "#d97706",
+                flexShrink: 0,
               }}
-              aria-hidden="true"
             />
-            <span
-              className="sidebar-hide-sm"
-              style={{
-                color: isLive
-                  ? "#b45309"
-                  : isSimulated
-                    ? "#166534"
-                    : overviewError
-                      ? "#b91c1c"
-                      : "var(--text-muted)",
-                fontWeight: isLive ? 700 : 500,
-              }}
-            >
-              {footerLabel}
-            </span>
+            {isSimulated ? (
+              <span style={{ fontSize: "12px", color: "#374151" }}>
+                Backend: simulated
+              </span>
+            ) : (
+              <span
+                style={{ fontSize: "12px", fontWeight: 700, color: "#b45309" }}
+              >
+                LIVE SLACK
+              </span>
+            )}
           </div>
 
           <div
             style={{
-              borderTop: "1px solid var(--border-default)",
-              padding: "10px 12px",
               display: "flex",
               alignItems: "center",
               gap: "8px",
+              minWidth: 0,
             }}
           >
             <div
               style={{
                 width: "28px",
                 height: "28px",
-                minWidth: "28px",
-                borderRadius: "9999px",
-                backgroundColor: "var(--bg-subtle)",
-                border: "1px solid var(--border-default)",
-                color: "var(--text-secondary)",
-                fontSize: "11px",
-                fontWeight: 600,
-                display: "inline-flex",
+                borderRadius: "999px",
+                backgroundColor: "#e5e7eb",
+                color: "#1f2937",
+                display: "flex",
                 alignItems: "center",
                 justifyContent: "center",
+                fontSize: "11px",
+                fontWeight: 700,
+                flexShrink: 0,
               }}
             >
-              {getInitials(userName)}
+              {getInitials(meData?.display_name ?? meData?.email)}
             </div>
-            <div className="sidebar-hide-sm" style={{ minWidth: 0 }}>
+            <div style={{ minWidth: 0, flex: 1 }}>
               <div
                 style={{
                   fontSize: "12px",
                   fontWeight: 600,
-                  color: "var(--text-primary)",
-                  whiteSpace: "nowrap",
+                  color: "#111827",
                   overflow: "hidden",
                   textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
                 }}
               >
-                {userName}
+                {meData?.display_name || meData?.email || "Local user"}
               </div>
               <div
                 style={{
                   fontSize: "11px",
-                  color: "var(--text-muted)",
-                  whiteSpace: "nowrap",
+                  color: "#6b7280",
                   overflow: "hidden",
                   textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
                 }}
               >
-                {meData?.email || roleLabel}
+                {meData?.email || roleBadge.label}
               </div>
             </div>
           </div>
         </div>
       </aside>
 
-      <div className="shell-main-col">
-        <header className="shell-topbar">
-          <nav
-            aria-label="Breadcrumb"
+      {/* Main Column */}
+      <div className="app-main-col">
+        <header className="app-topbar">
+          <div
             style={{
               display: "flex",
               alignItems: "center",
-              gap: "6px",
-              fontSize: "13px",
-              color: "var(--text-muted)",
+              gap: "8px",
               minWidth: 0,
-              overflow: "hidden",
-              whiteSpace: "nowrap",
+              flexWrap: "wrap",
             }}
           >
-            {breadcrumbs.map((crumb, idx) => (
-              <Fragment key={`${crumb.label}-${idx}`}>
-                {idx > 0 && (
-                  <ChevronRight size={14} color="var(--text-faint)" />
-                )}
-                {crumb.to ? (
-                  <Link
-                    to={crumb.to}
-                    style={{
-                      color: "var(--text-muted)",
-                      textDecoration: "none",
-                    }}
-                  >
-                    {crumb.label}
-                  </Link>
-                ) : (
-                  <span
-                    style={{
-                      color: "var(--text-primary)",
-                      fontWeight: 500,
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                    }}
-                  >
-                    {crumb.label}
-                  </span>
-                )}
-              </Fragment>
-            ))}
-          </nav>
+            <button
+              type="button"
+              className="btn-secondary mobile-nav-btn"
+              aria-label="Open navigation menu"
+              style={{ width: "32px", height: "32px", padding: 0 }}
+              onClick={() => setMobileMenuOpen((v) => !v)}
+            >
+              <Menu size={16} />
+            </button>
+
+            <nav aria-label="Breadcrumb" style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap", fontSize: "13px" }}>
+              {breadcrumbs.map((crumb, idx) => (
+                <span
+                  key={`${crumb.label}-${idx}`}
+                  style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
+                >
+                  {idx > 0 && <ChevronRight size={14} color="#9ca3af" />}
+                  {crumb.to ? (
+                    <Link
+                      to={crumb.to}
+                      style={{ color: "#6b7280", textDecoration: "none" }}
+                    >
+                      {crumb.label}
+                    </Link>
+                  ) : (
+                    <span style={{ color: "#111827", fontWeight: 600 }}>
+                      {crumb.label}
+                    </span>
+                  )}
+                </span>
+              ))}
+            </nav>
+          </div>
 
           <div
             style={{
               display: "flex",
               alignItems: "center",
               gap: "10px",
-              flexShrink: 0,
+              flexWrap: "wrap",
             }}
           >
             {targetsList.length > 0 && (
-              <div
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: "6px",
-                }}
-              >
-                <Server size={14} color="var(--text-muted)" />
+              <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "12px", color: "#6b7280" }}>
+                <span className="sidebar-hide-sm">Target</span>
                 <select
-                  aria-label="Active target"
-                  value={effectiveTarget}
-                  onChange={(e) => handleTargetChange(e.target.value)}
-                  className="font-mono-code"
+                  aria-label="Active workspace target"
+                  value={activeTarget}
+                  onChange={(e) => handleSelectTarget(e.target.value)}
+                  className="mono"
                   style={{
                     height: "32px",
-                    padding: "0 10px",
-                    borderRadius: "var(--radius-md)",
+                    padding: "0 8px",
+                    borderRadius: "6px",
                     border: "1px solid var(--border-default)",
-                    backgroundColor: "var(--bg-surface)",
+                    backgroundColor: "#ffffff",
                     fontSize: "12px",
-                    color: "var(--text-primary)",
-                    cursor: "pointer",
+                    color: "#111827",
                   }}
                 >
                   {targetsList.map((t) => (
                     <option key={t.name} value={t.name}>
-                      {t.name}
+                      {t.name} ({t.backend})
                     </option>
                   ))}
                 </select>
-              </div>
+              </label>
             )}
 
-            {/* User Chip */}
             <div
               style={{
                 display: "inline-flex",
                 alignItems: "center",
                 gap: "8px",
-                padding: "3px 8px 3px 4px",
-                borderRadius: "9999px",
+                padding: "4px 10px",
+                borderRadius: "999px",
                 border: "1px solid var(--border-default)",
-                backgroundColor: "var(--bg-page)",
+                backgroundColor: "#ffffff",
               }}
             >
-              <span
-                style={{
-                  width: "24px",
-                  height: "24px",
-                  borderRadius: "9999px",
-                  backgroundColor: "var(--bg-surface)",
-                  border: "1px solid var(--border-default)",
-                  color: "var(--text-secondary)",
-                  fontSize: "11px",
-                  fontWeight: 600,
-                  display: "inline-flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                {getInitials(userName)}
+              <span style={{ fontSize: "12px", fontWeight: 600, color: "#111827" }}>
+                {meData?.display_name || "Local user"}
               </span>
-              <span
-                style={{
-                  fontSize: "12px",
-                  fontWeight: 600,
-                  color: "var(--text-primary)",
-                }}
-              >
-                {userName}
-              </span>
-              <span className={roleBadgeClass}>{roleLabel}</span>
+              <span className={roleBadge.className}>{roleBadge.label}</span>
             </div>
 
-            <button
-              type="button"
-              className="btn-secondary"
-              style={{ height: "32px", padding: "0 10px", fontSize: "12px" }}
-              onClick={() => void handleSignOut()}
-            >
-              <LogOut size={13} />
-              <span>Sign out</span>
-            </button>
+            {meData?.type === "user" && (
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={handleSignOut}
+                style={{ height: "32px", padding: "0 10px", fontSize: "12px" }}
+              >
+                <LogOut size={14} /> Sign out
+              </button>
+            )}
           </div>
         </header>
 
-        <main className="shell-content">
+        <main className="app-content">
           <Outlet
             context={{
-              activeTarget: effectiveTarget,
+              activeTarget,
               targetsList,
-              overviewData,
-              overviewError,
               meData,
+              overviewData,
               refreshTick,
               refreshAll,
             }}

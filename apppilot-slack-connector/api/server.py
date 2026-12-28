@@ -41,6 +41,12 @@ from api.auth import OIDCClient, OIDCConfig, sanitize_return_to  # noqa: E402
 from api.db import AppDatabase  # noqa: E402
 from api.security import SESSION_COOKIE_NAME, ensure_localhost  # noqa: E402
 from api.slack_bridge import SlackBridge  # noqa: E402
+from api.slack_catalog import (  # noqa: E402
+    DEFAULT_READ_SCOPES,
+    SLACK_CAPABILITY_SCOPE_TABLE,
+    SLACK_PERMISSION_GROUPS,
+    slack_oauth_config_status,
+)
 
 LOCAL_ORIGIN = re.compile(r"^https?://localhost(:\d+)?$")
 LOCK = threading.Lock()
@@ -141,6 +147,10 @@ class Api:
             self.db = AppDatabase(state_dir / "apppilot.sqlite")
         self.approval_authority = DbApprovalAuthority(self.db, self.org_id, self.target)
         self.session.executor.approvals = self.approval_authority
+        saved_lim = self.db.get_connector_limits(self.org_id, self.target)
+        if saved_lim.get("updated_at") is not None:
+            self.session.policy.max_writes_per_hour = int(saved_lim["max_writes_per_hour"])
+            self.session.policy.kill_switch = bool(saved_lim["paused"])
 
     def connected_workspace_id(self) -> str:
         return str(self.session.connector.settings.get("team_id") or "")
@@ -258,6 +268,24 @@ class Api:
             if self.db.count_role_holders(self.org_id, "approver") == 0:
                 raise PolicyDenied(
                     "No user holds the approver role. Ask an admin to assign an approver in Settings > Access."
+                )
+
+        spec = self.manifest.capabilities[cap]
+        saved_lim = self.db.get_connector_limits(self.org_id, self.target)
+        if saved_lim.get("updated_at") is not None:
+            self.session.policy.max_writes_per_hour = int(saved_lim["max_writes_per_hour"])
+            self.session.policy.kill_switch = bool(saved_lim["paused"])
+            if apply and spec.kind == "write" and saved_lim["ceiling"] == "Read only":
+                raise PolicyDenied("connector ceiling is set to Read only")
+
+        conn_cfg = self.db.get_connector_connection(self.org_id, self.target)
+        if conn_cfg and apply and spec.kind == "write":
+            scopes = set(conn_cfg.get("scopes") or [])
+            if cap in ("add_to_group", "remove_from_group") and "usergroups:write" not in scopes:
+                raise PolicyDenied("usergroups:write permission is not enabled on this connector")
+            if cap in ("deactivate_account", "reactivate_account") and not conn_cfg.get("deactivate_enabled"):
+                raise PolicyDenied(
+                    "deactivate_account is hidden and disabled by default; enable Admin SCIM permissions first"
                 )
 
         requester_name = principal["name"]
@@ -564,6 +592,7 @@ class Api:
 
     def pause(self, paused: bool, actor: str) -> dict:
         self.session.policy.kill_switch = bool(paused)
+        self.db.save_connector_limits(self.org_id, self.target, paused=bool(paused), updated_by=actor)
         self.session.audit.write("paused" if paused else "resumed", connector=self.manifest.id, requester=actor)
         self.db.record_audit_event(
             org_id=self.org_id,
@@ -1055,6 +1084,149 @@ def make_handler(reg: Registry, *, oidc_client: OIDCClient | None = None):
                             )
                             return self._send(200, rec)
                         return self._send(404, {"error": "not found"})
+
+                    # ---- Connector Catalog, State & Lifecycle Endpoints ----
+                    if method == "GET" and path == "/api/connectors/slack/catalog":
+                        if not can["run_read"]:
+                            raise PolicyDenied("No access yet, ask an admin")
+                        return self._send(200, {
+                            "capabilities": SLACK_CAPABILITY_SCOPE_TABLE,
+                            "permission_groups": SLACK_PERMISSION_GROUPS,
+                            "default_read_scopes": DEFAULT_READ_SCOPES,
+                        })
+
+                    if method == "GET" and path == "/api/connectors/slack/state":
+                        if not can["run_read"]:
+                            raise PolicyDenied("No access yet, ask an admin")
+                        tname = target or reg.default
+                        conn = reg.db.get_connector_connection(org_id, tname)
+                        all_conns = reg.db.list_connector_connections(org_id)
+                        lim = reg.db.get_connector_limits(org_id, tname)
+                        reqs = [
+                            r for r in reg.db.list_approval_requests(org_id, target=tname)
+                            if r["capability"] == "connector.connect" and r["status"] in ("pending", "approved")
+                        ]
+                        return self._send(200, {
+                            "target": tname,
+                            "oauth_config": slack_oauth_config_status(),
+                            "connection": conn,
+                            "all_connections": all_conns,
+                            "limits": lim,
+                            "catalog": SLACK_CAPABILITY_SCOPE_TABLE,
+                            "permission_groups": SLACK_PERMISSION_GROUPS,
+                            "default_read_scopes": DEFAULT_READ_SCOPES,
+                            "pending_connector_requests": reqs,
+                        })
+
+                    if method == "POST" and path == "/api/connectors/slack/request":
+                        if principal["type"] != "user" or not can["run_read"]:
+                            raise PolicyDenied("signed-in access required to request a connector")
+                        tname = str(body.get("target") or reg.default).strip()
+                        note = str(body.get("reason") or "").strip()
+                        summary = f"Connect Slack workspace ({tname})" + (f": {note}" if note else "")
+                        req = reg.db.create_approval_request(
+                            org_id=org_id,
+                            target=tname,
+                            connector_id="slack",
+                            capability="connector.connect",
+                            plan_hash="connector-connect",
+                            requester_user_id=principal.get("user_id"),
+                            requester_name=principal["name"],
+                            summary=summary,
+                            inputs={"target": tname, "reason": note},
+                        )
+                        reg.db.record_audit_event(
+                            org_id=org_id, target=tname, actor=principal["name"],
+                            action="connector_requested", capability="connector.connect",
+                            event_target=req["id"], result="pending",
+                        )
+                        return self._send(200, {"request": req, "message": "Request submitted to approvers."})
+
+                    if method == "POST" and path == "/api/connectors/slack/config":
+                        self._require_admin(principal)
+                        tname = str(body.get("target") or reg.default).strip()
+                        install_mode = str(body.get("install_mode") or "consent_workspace")
+                        scopes = list(body.get("scopes") or DEFAULT_READ_SCOPES)
+                        alerts_on = bool(body.get("alerts_channel_enabled", False))
+                        deact_on = bool(body.get("deactivate_enabled", False))
+                        reauth_days = int(body.get("reauth_days", 180))
+                        notify_group = str(body.get("notify_group") or "IT Admins")
+                        conn = reg.db.save_connector_config(
+                            org_id, tname,
+                            install_mode=install_mode,
+                            scopes=scopes,
+                            alerts_channel_enabled=alerts_on,
+                            deactivate_enabled=deact_on,
+                            reauth_days=reauth_days,
+                            notify_group=notify_group,
+                        )
+                        lim_in = body.get("limits")
+                        lim = reg.db.get_connector_limits(org_id, tname)
+                        if isinstance(lim_in, dict):
+                            lim = reg.db.save_connector_limits(
+                                org_id, tname,
+                                max_writes_per_hour=lim_in.get("max_writes_per_hour"),
+                                ceiling=lim_in.get("ceiling"),
+                                paused=lim_in.get("paused"),
+                                updated_by=principal["name"],
+                            )
+                            if tname in reg.targets:
+                                api_t = reg.get(tname)
+                                api_t.session.policy.max_writes_per_hour = int(lim["max_writes_per_hour"])
+                                api_t.session.policy.kill_switch = bool(lim["paused"])
+                        reg.db.record_audit_event(
+                            org_id=org_id, target=tname, actor=principal["name"],
+                            action="connector_config_saved", event_target=tname, result="ok",
+                            detail={"install_mode": install_mode, "scopes": conn["scopes"]},
+                        )
+                        return self._send(200, {"connection": conn, "limits": lim})
+
+                    if method == "POST" and path == "/api/connectors/slack/test":
+                        self._require_admin(principal)
+                        tname = str(body.get("target") or reg.default).strip()
+                        oauth_cfg = slack_oauth_config_status()
+                        conn = reg.db.get_connector_connection(org_id, tname)
+                        steps = [
+                            {
+                                "id": "oauth_config",
+                                "label": "Check Slack OAuth app configuration",
+                                "ok": oauth_cfg["configured"],
+                                "detail": (
+                                    "Slack client configuration present"
+                                    if oauth_cfg["configured"]
+                                    else f"Slack app is not configured (missing: {', '.join(oauth_cfg['missing'])})"
+                                ),
+                            },
+                            {
+                                "id": "oauth_token",
+                                "label": "Verify saved Slack OAuth credential",
+                                "ok": bool(conn and conn["has_token"] and conn["status"] == "active"),
+                                "detail": (
+                                    "Saved OAuth credential present"
+                                    if (conn and conn["has_token"] and conn["status"] == "active")
+                                    else "No authorized Slack OAuth token stored yet"
+                                ),
+                            },
+                        ]
+                        ok_all = all(s["ok"] for s in steps)
+                        return self._send(200, {"ok": ok_all, "steps": steps})
+
+                    if method == "POST" and path == "/api/connectors/slack/activate":
+                        self._require_admin(principal)
+                        tname = str(body.get("target") or reg.default).strip()
+                        conn = reg.db.get_connector_connection(org_id, tname)
+                        if not conn or not conn.get("has_token"):
+                            raise ACFError(
+                                "Slack OAuth connection has not been authorized yet",
+                                "unauthenticated",
+                            )
+                        return self._send(200, {"activated": True, "connection": conn})
+
+                    if method == "POST" and path == "/api/connectors/slack/disconnect":
+                        self._require_admin(principal)
+                        tname = str(body.get("target") or reg.default).strip()
+                        res = reg.db.disconnect_connector(org_id, tname, actor=principal["name"])
+                        return self._send(200, res)
 
                     # ---- Read routes ----
                     if method == "GET" and path in (

@@ -632,3 +632,337 @@ export function getHostFromUrl(url?: string | null): string | null {
     return url.replace(/^https?:\/\//, "").replace(/\/.*$/, "") || null;
   }
 }
+
+// ---- Stage (d): Typed Slack Connector Wizard/Live & Settings > Access Contracts ----
+
+export type SlackInstallMode = "consent_workspace" | "consent_org";
+
+export interface SlackCapabilityScopeRow {
+  capability: string;
+  kind: CapabilityKind;
+  tier: AccessTier;
+  methods: string[];
+  scopes: string[];
+  token_type: string;
+  plan: string;
+  default_enabled: boolean;
+  hidden_by_default: boolean;
+  notes: string;
+}
+
+export interface SlackPermissionGroup {
+  id: string;
+  label: string;
+  kind: "read" | "write" | "admin";
+  scopes: string[];
+  token_type: string;
+  plan: string;
+  default_enabled: boolean;
+  hidden_by_default: boolean;
+  capabilities: string[];
+}
+
+export interface SlackOAuthConfigStatus {
+  configured: boolean;
+  missing: string[];
+}
+
+export interface SlackTestStep {
+  id: string;
+  label: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface SlackTestSummary {
+  ok: boolean;
+  steps: SlackTestStep[];
+  checked_at?: number;
+  counts?: {
+    users?: number;
+    groups?: number;
+    duration_ms?: number;
+  };
+}
+
+export interface SlackConnectionRecord {
+  id: string;
+  org_id: string;
+  app_type: string;
+  target: string;
+  workspace_id: string | null;
+  workspace_name: string | null;
+  workspace_url: string | null;
+  install_mode: SlackInstallMode;
+  credential_storage: string;
+  status: "pending" | "active" | "disconnected" | "error" | string;
+  has_token: boolean;
+  token_expires_at: number | null;
+  rotation_enabled: boolean;
+  last_refreshed_at: number | null;
+  reauth_days: number;
+  notify_group: string;
+  scopes: string[];
+  alerts_channel_enabled: boolean;
+  deactivate_enabled: boolean;
+  test_summary: SlackTestSummary | null;
+  connected_by_user_id: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ConnectorLimitsRecord {
+  org_id: string;
+  target: string;
+  max_writes_per_hour: number;
+  ceiling: "Read only" | "Read and change";
+  paused: boolean;
+  updated_by: string | null;
+  updated_at: number | null;
+}
+
+export interface SlackConnectorCatalogResponse {
+  capabilities: SlackCapabilityScopeRow[];
+  permission_groups: SlackPermissionGroup[];
+  default_read_scopes: string[];
+}
+
+export interface SlackPendingConnectorRequest {
+  id: string;
+  capability: string;
+  summary: string;
+  requester_name: string;
+  status: string;
+  created_at: number;
+}
+
+export interface SlackConnectorStateResponse {
+  target: string;
+  oauth_config: SlackOAuthConfigStatus;
+  connection: SlackConnectionRecord | null;
+  all_connections: SlackConnectionRecord[];
+  limits: ConnectorLimitsRecord;
+  catalog: SlackCapabilityScopeRow[];
+  permission_groups: SlackPermissionGroup[];
+  default_read_scopes: string[];
+  pending_connector_requests: SlackPendingConnectorRequest[];
+}
+
+export interface SaveSlackConfigPayload {
+  target?: string;
+  install_mode: SlackInstallMode;
+  scopes: string[];
+  alerts_channel_enabled: boolean;
+  deactivate_enabled: boolean;
+  reauth_days?: number;
+  notify_group?: string;
+  limits?: {
+    max_writes_per_hour?: number;
+    ceiling?: "Read only" | "Read and change";
+    paused?: boolean;
+  };
+}
+
+export interface OrganizationRecord {
+  id: string;
+  slug: string;
+  name: string;
+  domain: string | null;
+  requester_cannot_approve_own: boolean;
+}
+
+export interface AccessUserRecord {
+  id: string;
+  email: string;
+  display_name: string | null;
+  status: string;
+  roles: AppRole[];
+  manual_roles: AppRole[];
+  group_roles: AppRole[];
+}
+
+export interface IdpGroupMappingRecord {
+  id: string;
+  idp_group: string;
+  role: AppRole;
+  created_by: string;
+  created_at: number;
+}
+
+export interface ServiceTokenRecord {
+  id: string;
+  name: string;
+  scopes: string[];
+  created_by: string;
+  created_at: number;
+  revoked_at: number | null;
+  last_used_at: number | null;
+}
+
+export interface AccessSettingsResponse {
+  org: OrganizationRecord;
+  users: AccessUserRecord[];
+  group_mappings: IdpGroupMappingRecord[];
+  service_tokens: ServiceTokenRecord[];
+}
+
+export function slackCatalog(): Promise<SlackConnectorCatalogResponse> {
+  return requestJson<SlackConnectorCatalogResponse>("/connectors/slack/catalog");
+}
+
+export function slackState(
+  targetOverride?: string
+): Promise<SlackConnectorStateResponse> {
+  return requestJson<SlackConnectorStateResponse>(
+    withTargetQuery("/connectors/slack/state", targetOverride)
+  );
+}
+
+export function requestSlackConnector(payload: {
+  target?: string;
+  reason?: string;
+}): Promise<{ request: SlackPendingConnectorRequest; message: string }> {
+  const target = payload.target ?? activeTarget;
+  return requestJson<{ request: SlackPendingConnectorRequest; message: string }>(
+    withTargetQuery("/connectors/slack/request", target),
+    {
+      method: "POST",
+      body: { target, reason: payload.reason ?? "" },
+    }
+  );
+}
+
+export function saveSlackConfig(
+  payload: SaveSlackConfigPayload
+): Promise<{ connection: SlackConnectionRecord; limits: ConnectorLimitsRecord }> {
+  const target = payload.target ?? activeTarget;
+  return requestJson<{
+    connection: SlackConnectionRecord;
+    limits: ConnectorLimitsRecord;
+  }>(withTargetQuery("/connectors/slack/config", target), {
+    method: "POST",
+    body: { ...payload, target },
+  });
+}
+
+export function testSlackConnector(
+  targetOverride?: string
+): Promise<{ ok: boolean; steps: SlackTestStep[] }> {
+  const target = targetOverride ?? activeTarget;
+  return requestJson<{ ok: boolean; steps: SlackTestStep[] }>(
+    withTargetQuery("/connectors/slack/test", target),
+    {
+      method: "POST",
+      body: { target },
+    }
+  );
+}
+
+export function activateSlackConnector(
+  targetOverride?: string
+): Promise<{ activated: boolean; connection: SlackConnectionRecord }> {
+  const target = targetOverride ?? activeTarget;
+  return requestJson<{
+    activated: boolean;
+    connection: SlackConnectionRecord;
+  }>(withTargetQuery("/connectors/slack/activate", target), {
+    method: "POST",
+    body: { target },
+  });
+}
+
+export function disconnectSlackConnector(
+  targetOverride?: string
+): Promise<{ disconnected: boolean; target: string }> {
+  const target = targetOverride ?? activeTarget;
+  return requestJson<{ disconnected: boolean; target: string }>(
+    withTargetQuery("/connectors/slack/disconnect", target),
+    {
+      method: "POST",
+      body: { target },
+    }
+  );
+}
+
+export function accessSettings(): Promise<AccessSettingsResponse> {
+  return requestJson<AccessSettingsResponse>("/settings/access");
+}
+
+export function updateOrgSettings(
+  requesterCannotApproveOwn: boolean
+): Promise<OrganizationRecord> {
+  return requestJson<OrganizationRecord>("/settings/access", {
+    method: "PATCH",
+    body: { requester_cannot_approve_own: requesterCannotApproveOwn },
+  });
+}
+
+export function upsertAccessUser(payload: {
+  email: string;
+  display_name?: string;
+  roles?: AppRole[];
+}): Promise<AccessUserRecord> {
+  return requestJson<AccessUserRecord>("/settings/access/users", {
+    method: "POST",
+    body: payload,
+  });
+}
+
+export function setUserRoles(
+  userId: string,
+  roles: AppRole[]
+): Promise<AccessUserRecord> {
+  return requestJson<AccessUserRecord>(
+    `/settings/access/users/${encodeURIComponent(userId)}/roles`,
+    {
+      method: "PUT",
+      body: { roles },
+    }
+  );
+}
+
+export function addGroupMapping(payload: {
+  idp_group: string;
+  role: AppRole;
+}): Promise<IdpGroupMappingRecord> {
+  return requestJson<IdpGroupMappingRecord>("/settings/access/groups", {
+    method: "POST",
+    body: payload,
+  });
+}
+
+export function removeGroupMapping(
+  mappingId: string
+): Promise<{ deleted: boolean }> {
+  return requestJson<{ deleted: boolean }>(
+    `/settings/access/groups/${encodeURIComponent(mappingId)}`,
+    {
+      method: "DELETE",
+    }
+  );
+}
+
+export function createServiceToken(payload: {
+  name: string;
+  scopes: string[];
+}): Promise<{ token: string; record: ServiceTokenRecord }> {
+  return requestJson<{ token: string; record: ServiceTokenRecord }>(
+    "/settings/access/tokens",
+    {
+      method: "POST",
+      body: payload,
+    }
+  );
+}
+
+export function revokeServiceToken(
+  tokenId: string
+): Promise<ServiceTokenRecord> {
+  return requestJson<ServiceTokenRecord>(
+    `/settings/access/tokens/${encodeURIComponent(tokenId)}/revoke`,
+    {
+      method: "POST",
+      body: {},
+    }
+  );
+}

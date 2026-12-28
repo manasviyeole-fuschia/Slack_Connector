@@ -62,6 +62,8 @@ class AppDatabase:
                 self._apply_migration_v2(db)
             if 3 not in done:
                 self._apply_migration_v3(db)
+            if 4 not in done:
+                self._apply_migration_v4(db)
 
     def _apply_migration_v1(self, db: sqlite3.Connection) -> None:
         now = _now()
@@ -253,20 +255,6 @@ class AppDatabase:
                 db.execute("ROLLBACK")
             raise
 
-    def _apply_migration_v3(self, db: sqlite3.Connection) -> None:
-        now = _now()
-        sess_cols = {r["name"] for r in db.execute("PRAGMA table_info(sessions)").fetchall()}
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            if "csrf_token" not in sess_cols:
-                db.execute("ALTER TABLE sessions ADD COLUMN csrf_token TEXT")
-            db.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (3, ?)", (now,))
-            db.execute("COMMIT")
-        except Exception:
-            if db.in_transaction:
-                db.execute("ROLLBACK")
-            raise
-
     def _apply_migration_v2(self, db: sqlite3.Connection) -> None:
         now = _now()
         user_cols = {r["name"] for r in db.execute("PRAGMA table_info(users)").fetchall()}
@@ -332,6 +320,29 @@ class AppDatabase:
             if "csrf_token" not in sess_cols:
                 db.execute("ALTER TABLE sessions ADD COLUMN csrf_token TEXT")
             db.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (3, ?)", (now,))
+            db.execute("COMMIT")
+        except Exception:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
+
+    def _apply_migration_v4(self, db: sqlite3.Connection) -> None:
+        now = _now()
+        conn_cols = {r["name"] for r in db.execute("PRAGMA table_info(connector_connections)").fetchall()}
+        lim_cols = {r["name"] for r in db.execute("PRAGMA table_info(connector_limits)").fetchall()}
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            if "reauth_days" not in conn_cols:
+                db.execute("ALTER TABLE connector_connections ADD COLUMN reauth_days INTEGER NOT NULL DEFAULT 180")
+            if "notify_group" not in conn_cols:
+                db.execute(
+                    "ALTER TABLE connector_connections ADD COLUMN notify_group TEXT NOT NULL DEFAULT 'IT Admins'"
+                )
+            if "test_summary_json" not in conn_cols:
+                db.execute("ALTER TABLE connector_connections ADD COLUMN test_summary_json TEXT")
+            if "paused" not in lim_cols:
+                db.execute("ALTER TABLE connector_limits ADD COLUMN paused INTEGER NOT NULL DEFAULT 0")
+            db.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (4, ?)", (now,))
             db.execute("COMMIT")
         except Exception:
             if db.in_transaction:
@@ -1418,3 +1429,188 @@ class AppDatabase:
                 tmp.write_text(json.dumps(raw_data, indent=1), encoding="utf-8")
                 tmp.replace(ap_file)
         return migrated
+
+    # ---- Connector Config, Limits & OAuth Connection State ------------------------
+
+    @staticmethod
+    def _format_connection(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "org_id": row["org_id"],
+            "app_type": row["app_type"],
+            "target": row["target"],
+            "workspace_id": row["workspace_id"],
+            "workspace_name": row["workspace_name"],
+            "workspace_url": row["workspace_url"],
+            "install_mode": row["install_mode"] or "consent_workspace",
+            "credential_storage": row["credential_storage"],
+            "status": row["status"],
+            "has_token": bool(row["token_ciphertext"]),
+            "token_expires_at": row["token_expires_at"],
+            "rotation_enabled": bool(row["rotation_enabled"]),
+            "last_refreshed_at": row["last_refreshed_at"],
+            "reauth_days": row["reauth_days"],
+            "notify_group": row["notify_group"],
+            "scopes": json.loads(row["scopes_json"] or "[]"),
+            "alerts_channel_enabled": bool(row["alerts_channel_enabled"]),
+            "deactivate_enabled": bool(row["deactivate_enabled"]),
+            "test_summary": json.loads(row["test_summary_json"]) if row["test_summary_json"] else None,
+            "connected_by_user_id": row["connected_by_user_id"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def get_connector_connection(self, org_id: str, target: str, *, app_type: str = "slack") -> dict[str, Any] | None:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT * FROM connector_connections WHERE org_id = ? AND app_type = ? AND target = ?",
+                (org_id, app_type, target),
+            ).fetchone()
+            return self._format_connection(row) if row else None
+
+    def list_connector_connections(self, org_id: str = "default", *, app_type: str = "slack") -> list[dict[str, Any]]:
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT * FROM connector_connections WHERE org_id = ? AND app_type = ? ORDER BY updated_at DESC",
+                (org_id, app_type),
+            ).fetchall()
+            return [self._format_connection(r) for r in rows]
+
+    def get_connector_limits(self, org_id: str, target: str) -> dict[str, Any]:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT * FROM connector_limits WHERE org_id = ? AND target = ?",
+                (org_id, target),
+            ).fetchone()
+            if not row:
+                return {
+                    "org_id": org_id,
+                    "target": target,
+                    "max_writes_per_hour": 20,
+                    "ceiling": "Read and change",
+                    "paused": False,
+                    "updated_by": None,
+                    "updated_at": None,
+                }
+            out = dict(row)
+            out["paused"] = bool(out["paused"])
+            return out
+
+    def save_connector_limits(
+        self,
+        org_id: str,
+        target: str,
+        *,
+        max_writes_per_hour: int | None = None,
+        ceiling: str | None = None,
+        paused: bool | None = None,
+        updated_by: str,
+    ) -> dict[str, Any]:
+        cur = self.get_connector_limits(org_id, target)
+        writes_val = max(0, int(cur["max_writes_per_hour"] if max_writes_per_hour is None else max_writes_per_hour))
+        ceil_val = ceiling if ceiling is not None else cur["ceiling"]
+        if ceil_val not in ("Read only", "Read and change"):
+            raise ACFError("ceiling must be 'Read only' or 'Read and change'", "invalid_input")
+        pause_val = cur["paused"] if paused is None else bool(paused)
+        now = _now()
+        with self._lock, self._connect() as db:
+            db.execute(
+                """INSERT INTO connector_limits (
+                       org_id, target, max_writes_per_hour, ceiling, paused, updated_by, updated_at
+                   )
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(org_id, target) DO UPDATE SET
+                       max_writes_per_hour = excluded.max_writes_per_hour,
+                       ceiling = excluded.ceiling,
+                       paused = excluded.paused,
+                       updated_by = excluded.updated_by,
+                       updated_at = excluded.updated_at""",
+                (org_id, target, writes_val, ceil_val, 1 if pause_val else 0, updated_by, now),
+            )
+        return self.get_connector_limits(org_id, target)
+
+    def save_connector_config(
+        self,
+        org_id: str,
+        target: str,
+        *,
+        install_mode: str,
+        scopes: list[str],
+        alerts_channel_enabled: bool,
+        deactivate_enabled: bool,
+        reauth_days: int = 180,
+        notify_group: str = "IT Admins",
+        app_type: str = "slack",
+    ) -> dict[str, Any]:
+        if install_mode not in ("consent_workspace", "consent_org"):
+            raise ACFError("install_mode must be 'consent_workspace' or 'consent_org'", "invalid_input")
+        clean_scopes = sorted({str(s).strip() for s in scopes if str(s).strip()})
+        now = _now()
+        with self._lock, self._connect() as db:
+            existing = db.execute(
+                "SELECT * FROM connector_connections WHERE org_id = ? AND app_type = ? AND target = ?",
+                (org_id, app_type, target),
+            ).fetchone()
+            if existing:
+                db.execute(
+                    """UPDATE connector_connections
+                       SET install_mode = ?, scopes_json = ?, alerts_channel_enabled = ?,
+                           deactivate_enabled = ?, reauth_days = ?, notify_group = ?, updated_at = ?
+                       WHERE id = ?""",
+                    (
+                        install_mode,
+                        json.dumps(clean_scopes),
+                        1 if alerts_channel_enabled else 0,
+                        1 if deactivate_enabled else 0,
+                        int(reauth_days),
+                        notify_group.strip() or "IT Admins",
+                        now,
+                        existing["id"],
+                    ),
+                )
+                cid = existing["id"]
+            else:
+                cid = _new_id("con_")
+                db.execute(
+                    """INSERT INTO connector_connections (
+                           id, org_id, app_type, target, install_mode, credential_storage, status,
+                           scopes_json, alerts_channel_enabled, deactivate_enabled,
+                           reauth_days, notify_group, created_at, updated_at
+                       ) VALUES (?, ?, ?, ?, ?, 'encrypted_db', 'pending', ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        cid, org_id, app_type, target, install_mode,
+                        json.dumps(clean_scopes),
+                        1 if alerts_channel_enabled else 0,
+                        1 if deactivate_enabled else 0,
+                        int(reauth_days),
+                        notify_group.strip() or "IT Admins",
+                        now, now,
+                    ),
+                )
+        return self.get_connector_connection(org_id, target, app_type=app_type)  # type: ignore[return-value]
+
+    def disconnect_connector(self, org_id: str, target: str, *, actor: str, app_type: str = "slack") -> dict[str, Any]:
+        now = _now()
+        with self._lock, self._connect() as db:
+            existing = db.execute(
+                "SELECT * FROM connector_connections WHERE org_id = ? AND app_type = ? AND target = ?",
+                (org_id, app_type, target),
+            ).fetchone()
+            if existing:
+                db.execute(
+                    """UPDATE connector_connections
+                       SET status = 'disconnected', token_ciphertext = NULL,
+                           refresh_token_ciphertext = NULL, token_expires_at = NULL, updated_at = ?
+                       WHERE id = ?""",
+                    (now, existing["id"]),
+                )
+        self.record_audit_event(
+            org_id=org_id,
+            app_type=app_type,
+            target=target,
+            actor=actor,
+            action="connector_disconnected",
+            event_target=target,
+            result="ok",
+        )
+        return {"disconnected": True, "target": target}

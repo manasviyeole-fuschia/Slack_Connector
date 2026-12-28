@@ -10,8 +10,9 @@ import { DashboardPage } from "./pages/DashboardPage";
 import { EstatePage } from "./pages/EstatePage";
 import { LoginPage } from "./pages/LoginPage";
 import { OperationsPage } from "./pages/OperationsPage";
+import { SettingsAccessPage } from "./pages/SettingsAccessPage";
 
-export default function App() {
+export function App() {
   return (
     <BrowserRouter>
       <AuthProvider>
@@ -26,6 +27,14 @@ export default function App() {
           >
             <Route index element={<DashboardPage />} />
             <Route path="connectors" element={<EstatePage />} />
+            <Route
+              path="connectors/slack"
+              element={<Navigate to="/connectors/slack/connect" replace />}
+            />
+            <Route
+              path="connectors/slack/connect"
+              element={<AddConnectorWizardPage />}
+            />
             <Route path="connectors/new" element={<AddConnectorWizardPage />} />
             <Route
               path="connectors/slack/:target"
@@ -39,6 +48,7 @@ export default function App() {
             <Route path="approvals" element={<ApprovalsPage />} />
             <Route path="operations" element={<OperationsPage />} />
             <Route path="audit" element={<AuditPage />} />
+            <Route path="settings/access" element={<SettingsAccessPage />} />
           </Route>
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
@@ -46,3 +56,5 @@ export default function App() {
     </BrowserRouter>
   );
 }
+
+export default App;

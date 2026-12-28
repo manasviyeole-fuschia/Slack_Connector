@@ -19,6 +19,7 @@ import {
   type OverviewResponse,
 } from "../api";
 import { AuditSection } from "../components/AuditSection";
+import { BRANDING } from "../branding";
 import {
   ACCESS_HEADER_TOOLTIP,
   AccessBadge,
@@ -29,6 +30,7 @@ import {
   StatusBadge,
 } from "../components/Badges";
 import { ErrorBanner } from "../components/ErrorBanner";
+import { ModalDialog } from "../components/ModalDialog";
 import { OperationsSection } from "../components/OperationsSection";
 import { RolePermissionsBanner } from "../components/RolePermissionsBanner";
 import { RunCapabilityModal } from "../components/RunCapabilityModal";
@@ -597,7 +599,7 @@ export function ConnectorOverviewPage() {
                       marginBottom: "8px",
                     }}
                   >
-                    {`App Pilot may write up to ${ov.rate_budget.max_writes_per_hour} times per hour`}
+                    {`${BRANDING.name} may write up to ${ov.rate_budget.max_writes_per_hour} times per hour`}
                   </div>
                   <div
                     style={{
@@ -1069,16 +1071,16 @@ export function ConnectorOverviewPage() {
                 }}
               >
                 <div style={{ color: "var(--text-muted)", fontWeight: 500 }}>
-                  Token type
+                  OAuth flow &amp; token type
                 </div>
                 <div style={{ color: "var(--text-primary)", fontWeight: 500 }}>
-                  User token (xoxp-)
+                  Confidential OAuth 2.0 Web App (bot token default; user token xoxp- for org admin SCIM only)
                 </div>
                 <div style={{ color: "var(--text-muted)", fontWeight: 500 }}>
                   Credential storage
                 </div>
                 <div className="font-mono-code" style={{ color: "var(--text-primary)" }}>
-                  Environment variable SLACK_USER_TOKEN (.env)
+                  Encrypted SQLite database (App Pilot server); .env reserved for CLI/lab
                 </div>
               </div>
               <div
@@ -1090,7 +1092,7 @@ export function ConnectorOverviewPage() {
                   fontSize: "13px",
                 }}
               >
-                Secrets are write-only. App Pilot never shows them again.
+                {`Secrets are write-only. ${BRANDING.name} never shows them again.`}
               </div>
             </div>
           )}
@@ -1412,122 +1414,74 @@ export function ConnectorOverviewPage() {
           )}
 
           {/* Grant Kit Modal */}
-          {grantKitOpen && (
+          <ModalDialog
+            open={grantKitOpen}
+            title="Slack grant kit"
+            onClose={() => setGrantKitOpen(false)}
+            maxWidth="540px"
+          >
             <div
               style={{
-                position: "fixed",
-                inset: 0,
-                backgroundColor: "rgba(17, 24, 39, 0.45)",
                 display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                padding: "16px",
-                zIndex: 50,
+                flexDirection: "column",
+                gap: "6px",
+                marginBottom: "16px",
               }}
-              onClick={() => setGrantKitOpen(false)}
             >
-              <div
-                className="card"
-                style={{ width: "100%", maxWidth: "540px", padding: "24px" }}
-                onClick={(e) => e.stopPropagation()}
-                role="dialog"
-                aria-modal="true"
-                aria-labelledby="grant-kit-title"
-              >
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    marginBottom: "12px",
-                  }}
-                >
-                  <h2
-                    id="grant-kit-title"
-                    style={{ margin: 0, fontSize: "16px", fontWeight: 600 }}
-                  >
-                    Slack grant kit
-                  </h2>
-                  <button
-                    type="button"
-                    onClick={() => setGrantKitOpen(false)}
-                    aria-label="Close"
+              {ov.grants.required.map((scope) => {
+                const isGranted = Boolean(
+                  ov.grants.granted && ov.grants.granted.includes(scope)
+                );
+                return (
+                  <div
+                    key={scope}
                     style={{
-                      border: "none",
-                      background: "transparent",
-                      color: "var(--text-muted)",
-                      cursor: "pointer",
+                      display: "flex",
+                      alignItems: "center",
+                      gap: "8px",
+                      fontSize: "13px",
+                      padding: "6px 10px",
+                      borderRadius: "6px",
+                      backgroundColor: "var(--bg-page)",
                     }}
                   >
-                    <X size={18} />
-                  </button>
-                </div>
-
-                <div
-                  style={{
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: "6px",
-                    marginBottom: "16px",
-                  }}
-                >
-                  {ov.grants.required.map((scope) => {
-                    const isGranted = Boolean(
-                      ov.grants.granted && ov.grants.granted.includes(scope)
-                    );
-                    return (
-                      <div
-                        key={scope}
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          gap: "8px",
-                          fontSize: "13px",
-                          padding: "6px 10px",
-                          borderRadius: "6px",
-                          backgroundColor: "var(--bg-page)",
-                        }}
-                      >
-                        {isGranted ? (
-                          <Check size={15} color="#16a34a" />
-                        ) : (
-                          <X size={15} color="#dc2626" />
-                        )}
-                        <span className="font-mono-code">{scope}</span>
-                      </div>
-                    );
-                  })}
-                </div>
-
-                <div
-                  style={{
-                    fontSize: "13px",
-                    fontWeight: 600,
-                    marginBottom: "6px",
-                  }}
-                >
-                  Install steps
-                </div>
-                <ol
-                  style={{
-                    margin: 0,
-                    paddingLeft: "18px",
-                    fontSize: "13px",
-                    color: "var(--text-secondary)",
-                    lineHeight: 1.6,
-                  }}
-                >
-                  <li>Create a Slack app in your workspace.</li>
-                  <li>Add these User Token Scopes under OAuth &amp; Permissions.</li>
-                  <li>
-                    Have an owner or admin install it and copy the{" "}
-                    <code className="font-mono-code">xoxp-</code> token into{" "}
-                    <code className="font-mono-code">.env</code>.
-                  </li>
-                </ol>
-              </div>
+                    {isGranted ? (
+                      <Check size={15} color="#16a34a" />
+                    ) : (
+                      <X size={15} color="#dc2626" />
+                    )}
+                    <span className="font-mono-code">{scope}</span>
+                  </div>
+                );
+              })}
             </div>
-          )}
+
+            <div
+              style={{
+                fontSize: "13px",
+                fontWeight: 600,
+                marginBottom: "6px",
+              }}
+            >
+              Install steps
+            </div>
+            <ol
+              style={{
+                margin: 0,
+                paddingLeft: "18px",
+                fontSize: "13px",
+                color: "var(--text-secondary)",
+                lineHeight: 1.6,
+              }}
+            >
+              <li>Create a Slack app and enable requested bot (or org admin user) scopes.</li>
+              <li>Configure the confidential OAuth app environment variables on the server.</li>
+              <li>
+                Authorize via App Pilot &rarr; Add Slack connector to store the
+                credential encrypted in the server database.
+              </li>
+            </ol>
+          </ModalDialog>
 
           {/* Run Capability Modal */}
           {runModalCap && (

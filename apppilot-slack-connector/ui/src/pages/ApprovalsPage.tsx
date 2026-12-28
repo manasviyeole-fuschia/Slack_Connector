@@ -32,6 +32,7 @@ import {
   StatusBadge,
 } from "../components/Badges";
 import { ErrorBanner } from "../components/ErrorBanner";
+import { ModalDialog } from "../components/ModalDialog";
 import type { ShellOutletContext } from "../components/Shell";
 
 interface OpenModeTokenState {
@@ -805,149 +806,58 @@ export function ApprovalsPage() {
       )}
 
       {/* Deny confirmation dialog */}
-      {denyTarget && (
-        <div
-          style={{
-            position: "fixed",
-            inset: 0,
-            backgroundColor: "rgba(17, 24, 39, 0.45)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            padding: "16px",
-            zIndex: 50,
-          }}
-          onClick={() => setDenyTarget(null)}
-        >
-          <div
-            className="card"
-            style={{ width: "100%", maxWidth: "420px", padding: "24px" }}
-            onClick={(e) => e.stopPropagation()}
-            role="alertdialog"
-            aria-modal="true"
-            aria-labelledby="deny-dialog-title"
+      <ModalDialog
+        open={Boolean(denyTarget)}
+        title="Deny request"
+        onClose={() => setDenyTarget(null)}
+        maxWidth="420px"
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => setDenyTarget(null)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn-primary"
+              style={{ backgroundColor: "#dc2626" }}
+              disabled={busyId === denyTarget?.id}
+              onClick={handleConfirmDeny}
+            >
+              {busyId === denyTarget?.id ? "Denying…" : "Confirm deny"}
+            </button>
+          </>
+        }
+      >
+        {denyTarget && (
+          <p
+            style={{
+              margin: 0,
+              fontSize: "13px",
+              color: "var(--text-secondary)",
+              lineHeight: 1.5,
+            }}
           >
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                marginBottom: "10px",
-              }}
-            >
-              <h2
-                id="deny-dialog-title"
-                style={{ margin: 0, fontSize: "16px", fontWeight: 600 }}
-              >
-                Deny request
-              </h2>
-              <button
-                type="button"
-                onClick={() => setDenyTarget(null)}
-                aria-label="Close"
-                style={{
-                  border: "none",
-                  background: "transparent",
-                  color: "var(--text-muted)",
-                  cursor: "pointer",
-                }}
-              >
-                <X size={18} />
-              </button>
-            </div>
-            <p
-              style={{
-                margin: "0 0 16px 0",
-                fontSize: "13px",
-                color: "var(--text-secondary)",
-                lineHeight: 1.5,
-              }}
-            >
-              Deny <code className="font-mono-code">{denyTarget.id}</code> (
-              {denyTarget.req.summary}) requested by{" "}
-              <strong>{denyTarget.req.requester}</strong>? Nothing will be
-              changed.
-            </p>
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "flex-end",
-                gap: "8px",
-              }}
-            >
-              <button
-                type="button"
-                className="btn-secondary"
-                onClick={() => setDenyTarget(null)}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="btn-primary"
-                style={{ backgroundColor: "#dc2626" }}
-                disabled={busyId === denyTarget.id}
-                onClick={handleConfirmDeny}
-              >
-                {busyId === denyTarget.id ? "Denying…" : "Confirm deny"}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+            Deny <code className="font-mono-code">{denyTarget.id}</code> (
+            {denyTarget.req.summary}) requested by{" "}
+            <strong>{denyTarget.req.requester}</strong>? Nothing will be
+            changed.
+          </p>
+        )}
+      </ModalDialog>
 
       {/* Open-mode approve modal fallback */}
-      {openApproveTarget && (
-        <div
-          style={{
-            position: "fixed",
-            inset: 0,
-            backgroundColor: "rgba(17, 24, 39, 0.45)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            padding: "16px",
-            zIndex: 50,
-          }}
-          onClick={() => setOpenApproveTarget(null)}
-        >
-          <div
-            className="card"
-            style={{ width: "100%", maxWidth: "420px", padding: "24px" }}
-            onClick={(e) => e.stopPropagation()}
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="open-approve-title"
-          >
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                marginBottom: "12px",
-              }}
-            >
-              <h2
-                id="open-approve-title"
-                style={{ margin: 0, fontSize: "16px", fontWeight: 600 }}
-              >
-                Approve request
-              </h2>
-              <button
-                type="button"
-                onClick={() => setOpenApproveTarget(null)}
-                aria-label="Close"
-                style={{
-                  border: "none",
-                  background: "transparent",
-                  color: "var(--text-muted)",
-                  cursor: "pointer",
-                }}
-              >
-                <X size={18} />
-              </button>
-            </div>
-            <form onSubmit={handleOpenApproveSubmit}>
+      <ModalDialog
+        open={Boolean(openApproveTarget)}
+        title="Approve request"
+        onClose={() => setOpenApproveTarget(null)}
+        maxWidth="420px"
+      >
+        {openApproveTarget && (
+          <form onSubmit={handleOpenApproveSubmit}>
               <div style={{ marginBottom: "12px" }}>
                 <label
                   htmlFor="open-approver-name"
@@ -1013,9 +923,8 @@ export function ApprovalsPage() {
                 </button>
               </div>
             </form>
-          </div>
-        </div>
-      )}
+        )}
+      </ModalDialog>
     </div>
   );
 }

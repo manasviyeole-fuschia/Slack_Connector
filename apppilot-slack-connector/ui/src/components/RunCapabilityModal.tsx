@@ -1,6 +1,5 @@
 import { useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
-import { X } from "lucide-react";
 import {
   run,
   type Capability,
@@ -11,6 +10,7 @@ import {
 } from "../api";
 import { AccessBadge, KindBadge, RiskBadge, StatusBadge } from "./Badges";
 import { ErrorBanner } from "./ErrorBanner";
+import { ModalDialog } from "./ModalDialog";
 
 type FormValues = Record<string, string | boolean>;
 
@@ -183,73 +183,25 @@ export function RunCapabilityModal({
   };
 
   return (
-    <div
-      style={{
-        position: "fixed",
-        inset: 0,
-        backgroundColor: "rgba(17, 24, 39, 0.45)",
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        padding: "24px",
-        zIndex: 50,
-      }}
-      onClick={onClose}
+    <ModalDialog
+      open
+      title={capability.name}
+      onClose={onClose}
+      maxWidth="680px"
     >
       <div
-        className="card"
         style={{
-          width: "100%",
-          maxWidth: "680px",
-          maxHeight: "90vh",
-          overflowY: "auto",
-          padding: "24px",
+          display: "flex",
+          alignItems: "center",
+          gap: "8px",
+          flexWrap: "wrap",
+          marginBottom: "14px",
         }}
-        onClick={(e) => e.stopPropagation()}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="run-cap-title"
       >
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            marginBottom: "8px",
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-            <h2
-              id="run-cap-title"
-              className="font-mono-code"
-              style={{
-                margin: 0,
-                fontSize: "16px",
-                fontWeight: 600,
-                color: "var(--text-primary)",
-              }}
-            >
-              {capability.name}
-            </h2>
-            <KindBadge kind={capability.kind} />
-            <AccessBadge tier={capability.tier} />
-            <RiskBadge risk={capability.risk} />
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close"
-            style={{
-              border: "none",
-              background: "transparent",
-              color: "var(--text-muted)",
-              cursor: "pointer",
-              padding: "4px",
-            }}
-          >
-            <X size={18} />
-          </button>
-        </div>
+        <KindBadge kind={capability.kind} />
+        <AccessBadge tier={capability.tier} />
+        <RiskBadge risk={capability.risk} />
+      </div>
 
         <p
           style={{
@@ -694,7 +646,6 @@ export function RunCapabilityModal({
             )}
           </div>
         )}
-      </div>
-    </div>
+    </ModalDialog>
   );
 }

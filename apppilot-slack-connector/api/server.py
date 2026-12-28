@@ -1,49 +1,16 @@
 """Local HTTP API for the App Pilot Slack connector.
 
-The UI never talks to Slack. It talks to this server, and this server talks to the
-framework (acf), which applies policy, approvals and audit exactly as the CLI does.
+The UI never talks to Slack directly. It talks to this server, and this server talks
+to the framework (acf) and the App Pilot SQLite database (api/db.py).
 
-Run (from the project root, venv active):
-    python api/server.py --target slack-lab        # offline simulator (safe default)
-    python api/server.py --target slack-sandbox    # real Slack, token read from .env
-
-Endpoints (all JSON, all under /api):
-    GET  /api/status                      dashboard cards: connector, connection, identity, counts
-    GET  /api/capabilities                every capability of the Slack manifest
-    POST /api/run                         {capability, inputs, apply, requester, token}
-    GET  /api/operations?status=&limit=   recent actions, built from the audit log
-    GET  /api/approvals                   open approval requests
-    POST /api/approvals/<id>/approve      {approver, mfa}
-    GET  /api/audit?tail=50               audit entries + hash-chain verification
-
-    GET  /api/me                          who the API key says you are: {name, role}
-    GET  /api/targets                     every Slack target in targets.yaml (estate list)
-    GET  /api/overview                    connector overview: health, rate budget, permission, grants
-    GET  /api/grants                      required vs granted Slack scopes for one target
-    GET  /api/matrix                      grants + ceiling for ALL targets (permission comparison)
-    POST /api/pause                       {paused: bool} - the policy kill switch (in memory)
-
-Every endpoint takes an optional ?target=<name> (POST: "target" in the body). Default is the
-target given with --target.
-
-Security: binds to 127.0.0.1 only. CORS is limited to localhost origins.
-Two named people, each with a personal key in .env (set BOTH or NEITHER):
-    ACF_OWNER_KEY      the owner (default name "manasvi", change with ACF_OWNER_NAME)
-    ACF_OPERATOR_KEY   an operator (default name "parth", change with ACF_OPERATOR_NAME)
-    (ACF_APPROVER_KEY is still accepted as an alias for ACF_OWNER_KEY)
-Strict model: everyone can read everything. Operators run read and operator-tier actions and
-REQUEST approval-tier ones; they cannot approve. The owner runs read and operator-tier actions
-and APPROVES other people's requests; she cannot run an approval-tier change herself, because
-nobody may approve their own request. After approval the requester runs it with
-POST /api/approvals/<id>/execute, so no token ever has to be handed over.
-Send the key as the header "X-API-Key". The server decides who you are from the key. With
-neither key set the API is open (development only) and the caller supplies the names.
-
-    POST /api/approvals/<id>/execute      run an approved request (requester only)
-    POST /api/approvals/<id>/deny         deny a request (owner only); recorded in the audit log
-
-Slack approvals (optional, see api/slack_bridge.py): requests are posted to the owner in Slack with
-Approve / Deny buttons; clicks are trusted because Slack authenticates the clicker.
+Authentication & Authorization:
+- Binds strictly to localhost (127.0.0.1 / ::1). No unauthenticated bypass / open mode.
+- Human users authenticate via server session cookie (Stage c adds OIDC/PKCE login).
+- Automation callers authenticate via named, revocable, hashed service tokens
+  (Authorization: Bearer ap_svc_... or X-Service-Token) limited to configured scopes.
+- Service tokens can NEVER approve or deny requests, and actions are audited under
+  the token's name.
+- Approvals are role-based (`approver` DB role), never bound to fixed people.
 """
 from __future__ import annotations
 
@@ -52,24 +19,32 @@ import hmac
 import json
 import os
 import re
+import secrets
 import sys
 import threading
 from datetime import datetime, timezone
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from typing import Any
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import yaml
-from slack_bridge import SlackBridge  # api/ is on sys.path when run as: python api/server.py
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from acf.config import open_target  # noqa: E402
 from acf.errors import ACFError, PolicyDenied  # noqa: E402
+from api.auth import OIDCClient, OIDCConfig, sanitize_return_to  # noqa: E402
+from api.db import AppDatabase  # noqa: E402
+from api.security import SESSION_COOKIE_NAME, ensure_localhost  # noqa: E402
+from api.slack_bridge import SlackBridge  # noqa: E402
 
-LOCAL_ORIGIN = re.compile(r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$")
-LOCK = threading.Lock()          # one request at a time: the audit file and sim state are not thread-safe
+LOCAL_ORIGIN = re.compile(r"^https?://localhost(:\d+)?$")
+LOCK = threading.Lock()
+RISK_FROM_TIER = {"read": "low", "operator": "medium", "approval": "high", "never": "high"}
 
 
 def load_dotenv(path: Path) -> None:
@@ -83,61 +58,101 @@ def load_dotenv(path: Path) -> None:
             os.environ.setdefault(k.strip(), v.strip())
 
 
-# The framework has no separate risk rating; the tier (how much oversight an action needs) is what
-# it enforces. We derive a plain Low / Medium / High label from it so the UI can show both.
-RISK_FROM_TIER = {"read": "low", "operator": "medium", "approval": "high", "never": "high"}
+def abilities(principal: dict[str, Any]) -> dict[str, bool]:
+    """Compute UI and server enforcement capabilities for the authenticated principal."""
+    if principal["type"] == "service_token":
+        scopes = set(principal.get("scopes") or [])
+        return {
+            "manage_access": False,
+            "run_read": bool(scopes & {"read", "run:read", "run:operator"}),
+            "run_operator_tier": "run:operator" in scopes,
+            "request_approval_tier": "request_approval" in scopes,
+            "approve": False,
+            "pause": "pause" in scopes,
+            "resume": False,
+        }
+    roles = set(principal.get("roles") or [])
+    return {
+        "manage_access": "admin" in roles,
+        "run_read": bool(roles & {"viewer", "operator", "approver", "admin"}),
+        "run_operator_tier": "operator" in roles,
+        "request_approval_tier": "operator" in roles,
+        "approve": "approver" in roles,
+        "pause": bool(roles & {"operator", "admin"}),
+        "resume": bool(roles & {"approver", "admin"}),
+    }
 
-OWNER, OPERATOR = "owner", "operator"
+
+def _display_name_from_principal(principal: dict[str, Any]) -> str:
+    if principal["type"] == "service_token":
+        return str(principal["name"])
+    return str(principal.get("display_name") or principal.get("email") or principal["name"])
 
 
-def role_names() -> dict[str, str]:
-    return {OWNER: (os.environ.get("ACF_OWNER_NAME") or "manasvi").strip().lower(),
-            OPERATOR: (os.environ.get("ACF_OPERATOR_NAME") or "parth").strip().lower()}
+class DbApprovalAuthority:
+    """Single source of truth for API approvals via apppilot.sqlite; never trusts approvals.json."""
 
+    def __init__(self, db: AppDatabase, org_id: str, target: str):
+        self.db = db
+        self.org_id = org_id
+        self.target = target
+        self._exec_leases: dict[str, str] = {}
 
-def identify(provided: str, keys: dict[str, str], names: dict[str, str]) -> tuple[str, str] | None:
-    """Match a presented key to a person in constant time. Returns (name, role) or None."""
-    for role, key in keys.items():
-        if provided and hmac.compare_digest(provided.encode(), key.encode()):
-            return names[role], role
-    return None
+    def request(self, capability: str, plan_hash: str, requester: str, summary: str) -> str:
+        return secrets.token_hex(8)
 
+    def pending(self) -> dict[str, Any]:
+        return {}
 
-def abilities(role: str) -> dict:
-    """What the UI may offer this role. The server enforces the same rules; this only drives buttons."""
-    if role == OWNER:
-        return {"run_read": True, "run_operator_tier": True, "request_approval_tier": False,
-                "approve": True, "pause": True, "resume": True}
-    if role == OPERATOR:
-        return {"run_read": True, "run_operator_tier": True, "request_approval_tier": True,
-                "approve": False, "pause": True, "resume": False}
-    return {"run_read": True, "run_operator_tier": True, "request_approval_tier": True,
-            "approve": True, "pause": True, "resume": True}      # open mode (development)
+    def approve(self, request_id: str, approver: str, mfa: bool, *, allow_self: bool = False) -> str | None:
+        raise PolicyDenied("approvals must be recorded in apppilot.sqlite")
+
+    def issue_exec_handle(self, request_id: str) -> str:
+        handle = f"dbexec.{secrets.token_urlsafe(24)}"
+        self._exec_leases[handle] = request_id
+        return handle
+
+    def consume(self, token: str, capability: str, plan_hash: str) -> list[str]:
+        rid = self._exec_leases.pop(token, None)
+        if not rid:
+            raise PolicyDenied("approval handle is invalid or already used")
+        _, approvers = self.db.consume_approved_execution(
+            org_id=self.org_id,
+            request_id=rid,
+            capability=capability,
+            plan_hash=plan_hash,
+        )
+        return approvers
 
 
 class Api:
-    def __init__(self, config: Path, target: str):
+    def __init__(self, config: Path, target: str, *, db: AppDatabase | None = None, org_id: str = "default"):
         self.target = target
+        self.org_id = org_id
         self.config = Path(config).resolve()
         self.loaded_mtime = self.config.stat().st_mtime
-        self.bridge = None                     # SlackBridge, attached by the Registry (optional)
-        self._requests: dict[str, dict] = {}   # approval id -> {capability, inputs, requester} (memory only)
-        self._tokens: dict[str, str] = {}      # approval id -> single-use token, kept server side
+        self.bridge: SlackBridge | None = None
         self.session = open_target(config, target)
         self.manifest = self.session.connector.manifest
+        if db is not None:
+            self.db = db
+        else:
+            state_dir = self.session.audit.path.parent.parent
+            self.db = AppDatabase(state_dir / "apppilot.sqlite")
+        self.approval_authority = DbApprovalAuthority(self.db, self.org_id, self.target)
+        self.session.executor.approvals = self.approval_authority
+
+    def connected_workspace_id(self) -> str:
+        return str(self.session.connector.settings.get("team_id") or "")
 
     # ------------------------------------------------------------------ helpers
     def _tier_of(self, capability: str) -> str:
-        """The tier that actually applies: the manifest's, unless targets.yaml made it stricter."""
         spec = self.manifest.capabilities.get(capability)
         return self.session.policy.effective_tier(spec) if spec else "unknown"
 
     TERMINAL = {"read", "write_applied", "write_failed", "read_failed", "denied", "rejected", "rolled_back"}
 
     def _operations(self, terminal: bool = False) -> list[dict]:
-        """One row per audited event. The framework has no separate operation table; the
-        hash-chained audit log is the source of truth, so we present that.
-        terminal=True keeps only the final outcome of each action (what a person calls 'an operation')."""
         entries = self.session.audit.entries()
         who = {e["plan_hash"]: e["requester"] for e in entries if e.get("plan_hash") and e.get("requester")}
         summary = {e["plan_hash"]: e["summary"] for e in entries if e.get("plan_hash") and e.get("summary")}
@@ -150,9 +165,11 @@ class Api:
             ph = e.get("plan_hash")
             inputs = e.get("inputs")
             target = summary.get(ph) or (", ".join(f"{k}={v}" for k, v in inputs.items()) if inputs else "")
-            result = ("success" if ev in ("read", "write_applied", "verified", "approved")
-                      else "denied" if ev in ("denied", "rejected")
-                      else "failed" if ev.endswith("failed") or ev == "rolled_back" else "pending")
+            result = (
+                "success" if ev in ("read", "write_applied", "verified", "approved")
+                else "denied" if ev in ("denied", "rejected")
+                else "failed" if ev.endswith("failed") or ev == "rolled_back" else "pending"
+            )
             rows.append({
                 "id": "OP-" + str(e.get("hash", ""))[:12].upper(),
                 "capability": cap,
@@ -187,15 +204,19 @@ class Api:
         for o in ops:
             by_status[o["status"]] = by_status.get(o["status"], 0) + 1
         return {
-            "connector": {"id": self.manifest.id, "name": self.manifest.name,
-                          "version": self.manifest.version, "phase": self.manifest.phase,
-                          "capabilities": len(self.manifest.capabilities)},
+            "connector": {
+                "id": self.manifest.id,
+                "name": self.manifest.name,
+                "version": self.manifest.version,
+                "phase": self.manifest.phase,
+                "capabilities": len(self.manifest.capabilities),
+            },
             "target": self.target,
             "backend": "simulated" if c.settings.get("simulated") else "live",
             "policy_mode": getattr(self.session.policy, "mode", "unknown"),
             "connection": conn,
             "workspace": {"team_id": c.settings.get("team_id")},
-            "pending_approvals": len(self.session.approvals.pending()),
+            "pending_approvals": self.db.count_pending_approvals(self.org_id, target=self.target),
             "audit": {"verified": ok, "broken_at_line": bad_line},
             "operations": {"total": len(ops), "by_status": by_status},
         }
@@ -203,127 +224,271 @@ class Api:
     def capabilities(self) -> list[dict]:
         out = []
         for spec in self.manifest.capabilities.values():
+            tier = self._tier_of(spec.name)
             out.append({
                 "name": spec.name,
                 "description": " ".join(spec.description.split()),
                 "kind": spec.kind,
-                "tier": self._tier_of(spec.name),
-                "risk": RISK_FROM_TIER.get(self._tier_of(spec.name), "high"),
-                "approval_required": self._tier_of(spec.name) == "approval",
+                "tier": tier,
+                "risk": RISK_FROM_TIER.get(tier, "high"),
+                "approval_required": tier == "approval",
                 "reversible": spec.reversible,
                 "permissions": spec.permissions,
                 "inputs": {n: {**i.json_schema(), "required": i.required} for n, i in spec.inputs.items()},
             })
         return out
 
-    def run(self, body: dict) -> dict:
+    def run(self, body: dict, principal: dict[str, Any]) -> dict:
         cap = body.get("capability")
         if cap not in self.manifest.capabilities:
             raise ACFError(f"unknown capability '{cap}'", "invalid_input")
+        tier = self._tier_of(cap)
+        apply = bool(body.get("apply"))
+        can = abilities(principal)
+
+        if tier == "read" or not apply:
+            if not can["run_read"]:
+                raise PolicyDenied("read permission required")
+        elif tier == "operator":
+            if not can["run_operator_tier"]:
+                raise PolicyDenied("operator role or run:operator scope required")
+        elif tier == "approval":
+            if not can["request_approval_tier"]:
+                raise PolicyDenied("operator role or request_approval scope required")
+            if self.db.count_role_holders(self.org_id, "approver") == 0:
+                raise PolicyDenied(
+                    "No user holds the approver role. Ask an admin to assign an approver in Settings > Access."
+                )
+
+        requester_name = principal["name"]
+        inputs = body.get("inputs") or {}
         res = self.session.executor.run(
-            cap, body.get("inputs") or {}, requester=str(body.get("requester") or "ui.user"),
-            apply=bool(body.get("apply")), approval_token=body.get("token"),
-            limit=int(body.get("limit") or 100))
+            cap,
+            inputs,
+            requester=requester_name,
+            apply=apply,
+            approval_token=None,
+            limit=int(body.get("limit") or 100),
+        )
         out = res.to_dict()
         if out.get("approval_request"):
-            self._requests[out["approval_request"]] = {
-                "capability": cap, "inputs": body.get("inputs") or {},
-                "requester": str(body.get("requester") or "ui.user")}
+            rid = out["approval_request"]
+            summary = (out.get("plan") or {}).get("summary") or cap
+            plan_hash = (out.get("plan") or {}).get("hash") or ""
+            self.db.create_approval_request(
+                org_id=self.org_id,
+                target=self.target,
+                connector_id=self.manifest.id,
+                capability=cap,
+                plan_hash=plan_hash,
+                requester_user_id=principal.get("user_id"),
+                requester_name=requester_name,
+                summary=summary,
+                inputs=inputs,
+                request_id=rid,
+            )
+            self.db.record_audit_event(
+                org_id=self.org_id,
+                target=self.target,
+                actor=requester_name,
+                action="approval_requested",
+                capability=cap,
+                event_target=rid,
+                result="pending",
+                detail={"auth_type": principal["type"], "summary": summary},
+            )
             if self.bridge:
-                self.bridge.on_request(self, out["approval_request"], str(body.get("requester") or "ui.user"),
-                                       cap, (out.get("plan") or {}).get("summary") or cap)
+                self.bridge.on_request(self, rid, requester_name, cap, summary)
+        else:
+            self.db.record_audit_event(
+                org_id=self.org_id,
+                target=self.target,
+                actor=requester_name,
+                action="run",
+                capability=cap,
+                event_target=self.target,
+                result=out.get("status", "unknown"),
+                detail={"auth_type": principal["type"], "apply": apply},
+            )
         return out
 
-    def _denied_ids(self) -> set[str]:
-        """Denials live in the audit log, so they survive a restart."""
-        return {e["request_id"] for e in self.session.audit.entries()
-                if e.get("event") == "rejected" and e.get("request_id")}
-
-    def approvals_view(self) -> dict:
-        view, denied = {}, self._denied_ids()
-        for rid, rec in self.session.approvals.pending().items():
-            req = self._requests.get(rid)
-            state = "denied" if rid in denied else ("approved" if rid in self._tokens else "waiting")
-            view[rid] = {**rec, "state": state, "inputs": req["inputs"] if req else None,
-                         "slack": self.bridge.info(self.target, rid) if self.bridge else {"enabled": False}}
+    def approvals_view(self) -> dict[str, Any]:
+        view: dict[str, Any] = {}
+        rows = self.db.list_approval_requests(
+            self.org_id,
+            target=self.target,
+            statuses=("pending", "approved", "denied"),
+        )
+        for rec in rows:
+            state = "waiting" if rec["status"] == "pending" else rec["status"]
+            view[rec["id"]] = {
+                "capability": rec["capability"],
+                "plan_hash": rec["plan_hash"],
+                "requester": rec["requester_name"],
+                "requester_user_id": rec["requester_user_id"],
+                "required_role": rec["required_role"],
+                "summary": rec["summary"],
+                "created": rec["created_at"],
+                "approvers": [rec["decided_by_name"]] if rec["status"] == "approved" and rec["decided_by_name"] else [],
+                "used": rec["status"] == "executed",
+                "state": state,
+                "inputs": rec["inputs"],
+                "migrated_from": rec["migrated_from"],
+                "slack": self.bridge.info(self.target, rec["id"]) if self.bridge else {"enabled": False},
+            }
         return view
 
-    def execute(self, request_id: str, caller: str) -> dict:
-        """Run an approved request with the token the server kept. Only the requester may do this."""
-        req = self._requests.get(request_id)
-        if not req:
-            raise ACFError("this request is not known to the running API (it may predate a restart); "
-                           "submit it again", "not_found")
-        if req["requester"] != caller:
-            raise PolicyDenied("only the person who requested this change can run it")
-        token = self._tokens.get(request_id)
-        if not token:
-            raise ACFError("this request has not been approved yet", "invalid_input")
-        self._tokens.pop(request_id, None)           # single use, whatever happens next
-        self._requests.pop(request_id, None)
-        res = self.session.executor.run(req["capability"], req["inputs"], requester=caller,
-                                        apply=True, approval_token=token, limit=100)
+    def _record_external_approval(self, request_id: str, approver_name: str, *, allow_self: bool = False) -> None:
+        _ = allow_self
+        self.session.audit.write("approved", connector=self.manifest.id, request_id=request_id, approver=approver_name)
+
+    def _record_external_denial(self, request_id: str, actor_name: str, capability: str) -> None:
+        self.session.audit.write(
+            "rejected", connector=self.manifest.id, request_id=request_id, approver=actor_name, capability=capability
+        )
+
+    def approve(self, request_id: str, principal: dict[str, Any]) -> dict:
+        if principal["type"] != "user":
+            raise PolicyDenied("service tokens can never approve or deny requests")
+        actor_name = principal["name"]
+        decided = self.db.decide_approval_request(
+            org_id=self.org_id,
+            request_id=request_id,
+            actor_user_id=principal.get("user_id"),
+            actor_name=actor_name,
+            actor_roles=principal.get("roles") or [],
+            decision="approved",
+        )
+        self.session.audit.write("approved", connector=self.manifest.id, request_id=request_id, approver=actor_name)
+        self.db.record_audit_event(
+            org_id=self.org_id,
+            target=self.target,
+            actor=actor_name,
+            action="approval_approved",
+            capability=decided["capability"],
+            event_target=request_id,
+            result="ok",
+        )
+        who = decided["requester_name"]
+        if self.bridge:
+            self.bridge.on_decision(self, request_id, "approved", actor_name, who)
+        return {
+            "complete": True,
+            "token": None,
+            "requester": who,
+            "message": f"approved; {who} can now run it" if who else "approved",
+        }
+
+    def deny(self, request_id: str, principal: dict[str, Any]) -> dict:
+        if principal["type"] != "user":
+            raise PolicyDenied("service tokens can never approve or deny requests")
+        actor_name = principal["name"]
+        decided = self.db.decide_approval_request(
+            org_id=self.org_id,
+            request_id=request_id,
+            actor_user_id=principal.get("user_id"),
+            actor_name=actor_name,
+            actor_roles=principal.get("roles") or [],
+            decision="denied",
+        )
+        self.session.audit.write(
+            "rejected",
+            connector=self.manifest.id,
+            request_id=request_id,
+            approver=actor_name,
+            capability=decided["capability"],
+        )
+        self.db.record_audit_event(
+            org_id=self.org_id,
+            target=self.target,
+            actor=actor_name,
+            action="approval_denied",
+            capability=decided["capability"],
+            event_target=request_id,
+            result="denied",
+        )
+        if self.bridge:
+            self.bridge.on_decision(self, request_id, "denied", actor_name, decided["requester_name"])
+        return {"denied": True, "requester": decided["requester_name"], "message": "denied; nothing was changed"}
+
+    def execute(self, request_id: str, principal: dict[str, Any]) -> dict:
+        if principal["type"] != "user" or not principal.get("user_id"):
+            raise PolicyDenied("only an authenticated requesting human user may execute an approved request")
+        if "operator" not in set(principal.get("roles") or []):
+            raise PolicyDenied("operator role is required at execution time")
+        req = self.db.verify_execution_eligible(
+            org_id=self.org_id,
+            request_id=request_id,
+            actor_user_id=principal["user_id"],
+        )
+        if req["inputs"] is None:
+            raise ACFError(
+                "migrated pre-database request has no stored inputs; please submit a fresh request",
+                "invalid_input",
+            )
+        exec_handle = self.approval_authority.issue_exec_handle(request_id)
+        res = self.session.executor.run(
+            req["capability"],
+            req["inputs"],
+            requester=principal["name"],
+            apply=True,
+            approval_token=exec_handle,
+            limit=100,
+        )
         out = res.to_dict()
+        # Only record execution outcome if consume succeeded inside DbApprovalAuthority.
+        latest = self.db.get_approval_request(self.org_id, request_id)
+        if latest and latest["status"] == "executed":
+            self.db.mark_approval_executed(self.org_id, request_id, out.get("status", ""), out.get("message", ""))
+        self.db.record_audit_event(
+            org_id=self.org_id,
+            target=self.target,
+            actor=principal["name"],
+            action="approval_executed",
+            capability=req["capability"],
+            event_target=request_id,
+            result=out.get("status", "unknown"),
+        )
         if self.bridge:
             self.bridge.on_executed(self, request_id, out.get("status", ""), out.get("message", ""))
         return out
-
-    def approve(self, request_id: str, body: dict, reveal_token: bool = True) -> dict:
-        approver = str(body.get("approver") or "").strip()
-        if not approver:
-            raise ACFError("approver is required", "invalid_input")
-        if request_id in self._denied_ids():
-            raise ACFError("this request was denied", "invalid_input")
-        token = self.session.approvals.approve(request_id, approver, mfa=bool(body.get("mfa")))
-        self.session.audit.write("approved", connector=self.manifest.id,
-                                 request_id=request_id, approver=approver)
-        if token:
-            self._tokens[request_id] = token
-        who = (self._requests.get(request_id) or {}).get("requester")
-        if token and self.bridge:
-            self.bridge.on_decision(self, request_id, "approved", approver, who)
-        message = ("approved" + (f"; {who} can now run it" if who else "")) if token \
-            else "recorded; another approver is still needed"
-        return {"complete": token is not None, "token": token if reveal_token else None,
-                "requester": who, "message": message}
-
-    def deny(self, request_id: str, by: str) -> dict:
-        """The framework has no 'deny'; we record it in the audit log and refuse to approve it afterwards."""
-        pending = self.session.approvals.pending()
-        if request_id not in pending:
-            raise ACFError("unknown or expired approval request", "not_found")
-        if request_id in self._denied_ids():
-            raise ACFError("this request was already denied", "invalid_input")
-        req = self._requests.pop(request_id, None)
-        self._tokens.pop(request_id, None)
-        self.session.audit.write("rejected", connector=self.manifest.id, request_id=request_id, approver=by,
-                                 capability=(req or {}).get("capability") or pending[request_id].get("capability"))
-        if self.bridge:
-            self.bridge.on_decision(self, request_id, "denied", by, (req or {}).get("requester"))
-        return {"denied": True, "requester": (req or {}).get("requester"), "message": "denied; nothing was changed"}
 
     # ---- grants / overview / pause -------------------------------------------------
     def required_scopes(self) -> list[str]:
         return sorted({p.split()[0] for spec in self.manifest.capabilities.values() for p in spec.permissions})
 
     def grants(self) -> dict:
-        """Required scopes (from the manifest) against the scopes Slack says the token holds."""
         required, c = self.required_scopes(), self.session.connector
         if c.settings.get("simulated"):
             missing = set((c.settings.get("sim") or {}).get("missing_scopes") or [])
-            return {"required": required, "granted": [r for r in required if r not in missing],
-                    "missing": [r for r in required if r in missing], "source": "simulator", "error": None}
+            return {
+                "required": required,
+                "granted": [r for r in required if r not in missing],
+                "missing": [r for r in required if r in missing],
+                "source": "simulator",
+                "error": None,
+            }
         try:
             resp = c.http.request("GET", "/api/auth.test")
             header = resp.headers.get("x-oauth-scopes")
         except ACFError as exc:
             return {"required": required, "granted": None, "missing": None, "source": "error", "error": str(exc)}
         if header is None:
-            return {"required": required, "granted": None, "missing": None, "source": "unknown",
-                    "error": "Slack did not report the token's scopes"}
+            return {
+                "required": required,
+                "granted": None,
+                "missing": None,
+                "source": "unknown",
+                "error": "Slack did not report the token's scopes",
+            }
         have = {x.strip() for x in header.split(",") if x.strip()}
-        return {"required": required, "granted": [r for r in required if r in have],
-                "missing": [r for r in required if r not in have], "source": "slack", "error": None}
+        return {
+            "required": required,
+            "granted": [r for r in required if r in have],
+            "missing": [r for r in required if r not in have],
+            "source": "slack",
+            "error": None,
+        }
 
     def ceiling(self) -> str:
         pol = self.session.policy
@@ -336,6 +501,14 @@ class Api:
         hour = [e for e in entries if (self._age(e.get("time")) or 0) <= 3600]
         reads = [e for e in entries if e.get("event") == "read"]
         errors = sum(1 for e in day if str(e.get("event", "")).endswith("failed"))
+        latest_by_cap = {
+            e["capability"]: e for e in day
+            if e.get("capability") and str(e.get("event", "")) in self.TERMINAL
+        }
+        active_errors = sum(
+            1 for e in latest_by_cap.values()
+            if str(e.get("event", "")).endswith("failed")
+        )
         writes = sum(1 for e in hour if e.get("event") == "write_applied")
         workspace, error = {"team_id": c.settings.get("team_id")}, None
         try:
@@ -345,37 +518,62 @@ class Api:
             error = str(exc)
         g = self.grants()
         caps = list(self.manifest.capabilities.values())
-        health = "Unreachable" if error else ("Degraded" if errors else "Healthy")
+        health = "Unreachable" if error else ("Degraded" if active_errors else "Healthy")
         return {
             "target": self.target,
             "backend": "simulated" if c.settings.get("simulated") else "live",
             "title": f"{self.manifest.name} - {self.target}",
             "workspace": workspace,
-            "connector": {"id": self.manifest.id, "name": self.manifest.name,
-                          "version": self.manifest.version, "phase": self.manifest.phase},
-            "health": {"status": health, "error": error,
-                       "last_read_at": reads[-1]["time"] if reads else None,
-                       "last_read_age_s": self._age(reads[-1]["time"]) if reads else None,
-                       "freshness": "live (every read goes to Slack; nothing is cached)",
-                       "errors_24h": errors},
-            "rate_budget": {"writes_last_hour": writes, "max_writes_per_hour": pol.max_writes_per_hour,
-                            "percent": round(100 * writes / pol.max_writes_per_hour) if pol.max_writes_per_hour else 0,
-                            "throttled_24h": None},        # the HTTP client waits on 429s silently; not counted yet
-            "effective_permission": {"read": [s.name for s in caps if s.kind == "read"],
-                                     "change": [s.name for s in caps if s.kind == "write"],
-                                     "ceiling": self.ceiling(), "policy_mode": pol.mode},
-            "grants": {**g, "required_count": len(g["required"]),
-                       "granted_count": None if g["granted"] is None else len(g["granted"])},
+            "connector": {
+                "id": self.manifest.id,
+                "name": self.manifest.name,
+                "version": self.manifest.version,
+                "phase": self.manifest.phase,
+            },
+            "health": {
+                "status": health,
+                "error": error,
+                "last_read_at": reads[-1]["time"] if reads else None,
+                "last_read_age_s": self._age(reads[-1]["time"]) if reads else None,
+                "freshness": "live (every read goes to Slack; nothing is cached)",
+                "errors_24h": errors,
+            },
+            "rate_budget": {
+                "writes_last_hour": writes,
+                "max_writes_per_hour": pol.max_writes_per_hour,
+                "percent": round(100 * writes / pol.max_writes_per_hour) if pol.max_writes_per_hour else 0,
+                "throttled_24h": None,
+            },
+            "effective_permission": {
+                "read": [s.name for s in caps if s.kind == "read"],
+                "change": [s.name for s in caps if s.kind == "write"],
+                "ceiling": self.ceiling(),
+                "policy_mode": pol.mode,
+            },
+            "grants": {
+                **g,
+                "required_count": len(g["required"]),
+                "granted_count": None if g["granted"] is None else len(g["granted"]),
+            },
             "paused": pol.kill_switch,
-            "pending_approvals": len(self.session.approvals.pending()),
+            "pending_approvals": self.db.count_pending_approvals(self.org_id, target=self.target),
             "scope": {k: list(v) if isinstance(v, (list, tuple)) else v for k, v in (c.scope or {}).items()},
             "config_file": str(self.config),
             "slack_approvals": self.bridge.public_status() if self.bridge else {"enabled": False},
         }
 
-    def pause(self, paused: bool) -> dict:
+    def pause(self, paused: bool, actor: str) -> dict:
         self.session.policy.kill_switch = bool(paused)
-        self.session.audit.write("paused" if paused else "resumed", connector=self.manifest.id)
+        self.session.audit.write("paused" if paused else "resumed", connector=self.manifest.id, requester=actor)
+        self.db.record_audit_event(
+            org_id=self.org_id,
+            target=self.target,
+            actor=actor,
+            action="pause" if paused else "resume",
+            capability=None,
+            event_target=self.target,
+            result="ok",
+        )
         return {"paused": self.session.policy.kill_switch}
 
     def audit(self, tail: int) -> dict:
@@ -387,20 +585,28 @@ class Api:
 
 
 class Registry:
-    """All Slack targets in targets.yaml. A target's session is opened the first time it is asked for."""
+    """All Slack targets in targets.yaml, sharing one SQLite database."""
 
-    def __init__(self, config: Path, default: str):
-        self.config, self.default = config, default
+    def __init__(self, config: Path, default: str, *, db: AppDatabase | None = None, org_id: str = "default"):
+        self.config, self.default, self.org_id = config, default, org_id
+        self.raw_cfg = yaml.safe_load(self.config.read_text(encoding="utf-8")) or {}
         self.targets = self._read_targets()
         if default not in self.targets:
             raise ACFError(f"target '{default}' is not a Slack target in {config.name}", "invalid_input")
+        state_dir = Path(self.raw_cfg.get("state_dir") or ".acf")
+        if not state_dir.is_absolute():
+            state_dir = self.config.resolve().parent / state_dir
+        self.state_dir = state_dir
+        self.db = db or AppDatabase(state_dir / "apppilot.sqlite")
         self._apis: dict[str, Api] = {}
-        self.bridge = None
+        self.bridge: SlackBridge | None = None
 
     def _read_targets(self) -> dict:
         cfg = yaml.safe_load(self.config.read_text(encoding="utf-8")) or {}
-        return {n: t for n, t in (cfg.get("targets") or {}).items()
-                if str(t.get("connector", "")).rstrip("/").endswith("slack")}
+        return {
+            n: t for n, t in (cfg.get("targets") or {}).items()
+            if str(t.get("connector", "")).rstrip("/").endswith("slack")
+        }
 
     def get(self, name: str | None = None) -> Api:
         name = name or self.default
@@ -409,16 +615,14 @@ class Registry:
         stamp = self.config.stat().st_mtime
         old = self._apis.get(name)
         if old is not None and stamp != old.loaded_mtime:
-            # targets.yaml was edited while the server ran: reopen so the new scope and policy apply,
-            # keeping in-flight approvals and the pause switch.
-            fresh = Api(self.config, name)
-            fresh._requests, fresh._tokens, fresh.bridge = old._requests, old._tokens, self.bridge
+            fresh = Api(self.config, name, db=self.db, org_id=self.org_id)
+            fresh.bridge = self.bridge
             fresh.session.policy.kill_switch = old.session.policy.kill_switch
             self._apis[name] = fresh
             self.targets = self._read_targets()
             print(f"reloaded {self.config.name} for target {name}", file=sys.stderr)
         elif old is None:
-            self._apis[name] = Api(self.config, name)
+            self._apis[name] = Api(self.config, name, db=self.db, org_id=self.org_id)
             self._apis[name].bridge = self.bridge
         return self._apis[name]
 
@@ -426,9 +630,13 @@ class Registry:
         out = []
         for n, t in self.targets.items():
             st = t.get("settings") or {}
-            out.append({"name": n, "backend": "simulated" if st.get("simulated") else "live",
-                        "team_id": st.get("team_id"), "active": n == self.default,
-                        "policy_mode": (t.get("policy") or {}).get("mode")})
+            out.append({
+                "name": n,
+                "backend": "simulated" if st.get("simulated") else "live",
+                "team_id": st.get("team_id"),
+                "active": n == self.default,
+                "policy_mode": (t.get("policy") or {}).get("mode"),
+            })
         return out
 
     def matrix(self) -> dict:
@@ -443,46 +651,161 @@ class Registry:
                     ws = {"team_id": me.get("team_id"), "name": me.get("team"), "url": me.get("url")}
                 except ACFError:
                     ws = {"team_id": (self.targets[n].get("settings") or {}).get("team_id"), "name": None, "url": None}
-                rows.append({"target": n, "backend": "simulated" if sim else "live", "workspace": ws,
-                             "ok": g["error"] is None, "error": g["error"], "required": g["required"],
-                             "granted": g["granted"], "ceiling": api.ceiling(),
-                             "paused": api.session.policy.kill_switch})
-            except Exception as exc:        # a target that cannot even open (no token, bad config)
-                rows.append({"target": n, "ok": False, "error": str(exc), "workspace": None,
-                             "required": [], "granted": None, "ceiling": None, "paused": None})
+                rows.append({
+                    "target": n,
+                    "backend": "simulated" if sim else "live",
+                    "workspace": ws,
+                    "ok": g["error"] is None,
+                    "error": g["error"],
+                    "required": g["required"],
+                    "granted": g["granted"],
+                    "ceiling": api.ceiling(),
+                    "paused": api.session.policy.kill_switch,
+                })
+            except Exception as exc:
+                rows.append({
+                    "target": n,
+                    "ok": False,
+                    "error": str(exc),
+                    "workspace": None,
+                    "required": [],
+                    "granted": None,
+                    "ceiling": None,
+                    "paused": None,
+                })
         return {"targets": rows}
 
 
-def make_handler(reg: Registry, keys: dict[str, str], names: dict[str, str]):
-    class Handler(BaseHTTPRequestHandler):
-        server_version = "AppPilotSlackAPI/0.1"
+def make_handler(reg: Registry, *, oidc_client: OIDCClient | None = None):
+    oidc = oidc_client or OIDCClient()
 
-        def log_message(self, fmt, *args):      # one quiet line per request
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "AppPilotSlackAPI/0.2"
+
+        def log_message(self, fmt, *args):
             sys.stderr.write("api: " + (fmt % args) + "\n")
 
         # -------------------------------------------------- plumbing
+        @staticmethod
+        def _is_allowed_origin(origin: str) -> bool:
+            app_origin = (os.environ.get("APP_ORIGIN") or "").strip().rstrip("/")
+            if app_origin and origin == app_origin:
+                return True
+            return bool(LOCAL_ORIGIN.match(origin))
+
         def _cors(self) -> None:
             origin = self.headers.get("Origin", "")
-            if LOCAL_ORIGIN.match(origin):
+            if origin and self._is_allowed_origin(origin):
                 self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Access-Control-Allow-Credentials", "true")
                 self.send_header("Vary", "Origin")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type, X-API-Key")
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header(
+                    "Access-Control-Allow-Headers",
+                    "Content-Type, Authorization, X-Service-Token, X-CSRF-Token",
+                )
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 
-        def _send(self, code: int, payload) -> None:
+        def _send(self, code: int, payload, *, cookies: list[str] | None = None) -> None:
             data = json.dumps(payload, default=str).encode("utf-8")
             self.send_response(code)
             self._cors()
+            for c in cookies or ():
+                self.send_header("Set-Cookie", c)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
 
-        def _who(self):
-            """(name, role) for the caller; ('', 'open') when keys are not configured."""
-            if not keys:
-                return "", "open"
-            return identify(self.headers.get("X-API-Key", ""), keys, names)
+        def _redirect(self, location: str, *, cookies: list[str] | None = None) -> None:
+            self.send_response(302)
+            for c in cookies or ():
+                self.send_header("Set-Cookie", c)
+            self.send_header("Location", location)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def _cookie_value(self, name: str) -> str | None:
+            cookie_hdr = self.headers.get("Cookie") or ""
+            if not cookie_hdr:
+                return None
+            jar = SimpleCookie()
+            jar.load(cookie_hdr)
+            return jar[name].value if name in jar else None
+
+        @staticmethod
+        def _session_cookie_header(raw_session: str, max_age: int) -> str:
+            return (
+                f"{SESSION_COOKIE_NAME}={raw_session}; "
+                f"HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={max_age}"
+            )
+
+        def _authenticate(self) -> dict[str, Any] | None:
+            """Authenticate via session cookie or named hashed service token. No open bypass."""
+            auth_header = (self.headers.get("Authorization") or "").strip()
+            svc_token = (self.headers.get("X-Service-Token") or "").strip()
+            if auth_header.lower().startswith("bearer "):
+                svc_token = auth_header[7:].strip()
+            if svc_token:
+                tok = reg.db.verify_service_token(svc_token)
+                if not tok:
+                    return None
+                return {
+                    "type": "service_token",
+                    "auth_method": "service_token",
+                    "org_id": tok["org_id"],
+                    "user_id": None,
+                    "token_id": tok["id"],
+                    "name": tok["name"],
+                    "email": None,
+                    "display_name": tok["name"],
+                    "roles": [],
+                    "manual_roles": [],
+                    "group_roles": [],
+                    "scopes": tok["scopes"],
+                    "csrf_token": "",
+                }
+
+            raw_session = self._cookie_value(SESSION_COOKIE_NAME)
+            if raw_session:
+                sess = reg.db.verify_session(raw_session)
+                if sess:
+                    return {
+                        "type": "user",
+                        "auth_method": "cookie",
+                        "raw_session": raw_session,
+                        "org_id": sess["org_id"],
+                        "user_id": sess["user_id"],
+                        "name": sess["email"],
+                        "email": sess["email"],
+                        "display_name": sess["display_name"],
+                        "roles": sess["roles"],
+                        "manual_roles": sess["manual_roles"],
+                        "group_roles": sess["group_roles"],
+                        "scopes": [],
+                        "csrf_token": sess["csrf_token"],
+                    }
+            return None
+
+        def _verify_origin(self) -> bool:
+            origin = (self.headers.get("Origin") or "").strip().rstrip("/")
+            if origin:
+                return self._is_allowed_origin(origin)
+            referer = (self.headers.get("Referer") or "").strip()
+            if referer:
+                p = urlparse(referer)
+                if p.scheme and p.netloc:
+                    return self._is_allowed_origin(f"{p.scheme}://{p.netloc}")
+            return False
+
+        def _enforce_csrf(self, principal: dict[str, Any]) -> None:
+            if principal.get("auth_method") != "cookie":
+                return
+            if not self._verify_origin():
+                raise PolicyDenied("CSRF check failed: untrusted or missing Origin")
+            presented = (self.headers.get("X-CSRF-Token") or "").strip()
+            expected = str(principal.get("csrf_token") or "")
+            if not presented or not expected or not hmac.compare_digest(presented, expected):
+                raise PolicyDenied("CSRF check failed: invalid X-CSRF-Token")
 
         def _body(self) -> dict:
             n = int(self.headers.get("Content-Length") or 0)
@@ -497,81 +820,313 @@ def make_handler(reg: Registry, keys: dict[str, str], names: dict[str, str]):
                 raise ACFError("body must be a JSON object", "invalid_input")
             return data
 
+        @staticmethod
+        def _require_admin(principal: dict[str, Any]) -> None:
+            if principal["type"] != "user" or "admin" not in set(principal.get("roles") or []):
+                raise PolicyDenied("admin role is required")
+
+        def _handle_public_auth(self, method: str, path: str, qs: dict[str, str]) -> bool:
+            if method == "GET" and path == "/api/auth/config":
+                self._send(200, OIDCConfig().public_status())
+                return True
+
+            if method == "POST" and path == "/api/auth/login":
+                origin = (self.headers.get("Origin") or "").strip()
+                if origin and not self._is_allowed_origin(origin.rstrip("/")):
+                    self._send(403, {"error": "untrusted Origin", "code": "forbidden"})
+                    return True
+                cfg = OIDCConfig()
+                missing = cfg.missing_vars()
+                if missing:
+                    self._send(
+                        503,
+                        {
+                            "error": f"SSO is not configured; missing: {', '.join(missing)}",
+                            "code": "sso_not_configured",
+                            "missing": missing,
+                        },
+                    )
+                    return True
+                try:
+                    body = self._body()
+                    started = oidc.start_login(
+                        reg.db,
+                        return_to=body.get("return_to"),
+                        login_hint=body.get("login_hint"),
+                    )
+                    self._send(200, started)
+                except ACFError as exc:
+                    self._send(400, {"error": str(exc), "code": getattr(exc, "code", "invalid_input")})
+                return True
+
+            if method == "GET" and path == "/api/auth/login":
+                cfg = OIDCConfig()
+                missing = cfg.missing_vars()
+                if missing:
+                    self._send(
+                        503,
+                        {
+                            "error": f"SSO is not configured; missing: {', '.join(missing)}",
+                            "code": "sso_not_configured",
+                            "missing": missing,
+                        },
+                    )
+                    return True
+                try:
+                    started = oidc.start_login(
+                        reg.db,
+                        return_to=qs.get("return_to"),
+                        login_hint=qs.get("login_hint"),
+                    )
+                    self._redirect(started["authorize_url"])
+                except ACFError as exc:
+                    msg = urlencode({"error": str(exc)})
+                    self._redirect(f"/login?{msg}")
+                return True
+
+            if method == "GET" and path == "/api/auth/callback":
+                if qs.get("error"):
+                    detail = qs.get("error_description") or qs.get("error")
+                    self._redirect(f"/login?{urlencode({'error': detail})}")
+                    return True
+                code_val = qs.get("code") or ""
+                state_val = qs.get("state") or ""
+                if not code_val or not state_val:
+                    self._redirect(f"/login?{urlencode({'error': 'missing OIDC code or state'})}")
+                    return True
+                try:
+                    old_sess = self._cookie_value(SESSION_COOKIE_NAME)
+                    res = oidc.handle_callback(
+                        reg.db,
+                        code=code_val,
+                        state=state_val,
+                        org_id=reg.org_id,
+                        old_raw_session=old_sess,
+                    )
+                    cookie = self._session_cookie_header(res["raw_session"], res["ttl_seconds"])
+                    self._redirect(sanitize_return_to(res["return_to"]), cookies=[cookie])
+                except (PolicyDenied, ACFError) as exc:
+                    self._redirect(f"/login?{urlencode({'error': str(exc)})}")
+                except Exception:
+                    self.log_error("unexpected callback error")
+                    self._redirect(f"/login?{urlencode({'error': 'authentication failed'})}")
+                return True
+
+            return False
+
         def _dispatch(self, method: str) -> None:
             url = urlparse(self.path)
             qs = {k: v[0] for k, v in parse_qs(url.query).items()}
             path = url.path.rstrip("/")
-            who = self._who()
-            if who is None:
-                return self._send(401, {"error": "missing or wrong X-API-Key"})
-            name, role = who
+
+            if self._handle_public_auth(method, path, qs):
+                return
+
+            principal = self._authenticate()
+            if principal is None:
+                return self._send(401, {"error": "authentication required", "code": "unauthenticated"})
+            can = abilities(principal)
+            org_id = principal["org_id"]
             try:
+                if method in ("POST", "PUT", "PATCH", "DELETE"):
+                    self._enforce_csrf(principal)
+
+                if method == "POST" and path == "/api/auth/logout":
+                    if principal.get("raw_session"):
+                        reg.db.revoke_session(principal["raw_session"])
+                    cfg = OIDCConfig()
+                    logout_url = None
+                    if not cfg.missing_vars():
+                        try:
+                            meta = oidc.discover(cfg)
+                            end_ep = meta.get("end_session_endpoint")
+                            if end_ep:
+                                sep = "&" if "?" in end_ep else "?"
+                                params = urlencode({"post_logout_redirect_uri": cfg.post_logout_redirect_uri})
+                                logout_url = f"{end_ep}{sep}{params}"
+                        except ACFError:
+                            logout_url = None
+                    return self._send(
+                        200,
+                        {"ok": True, "logout_url": logout_url, "redirect_to": "/login"},
+                        cookies=[self._session_cookie_header("", 0)],
+                    )
+
                 with LOCK:
-                    body = self._body() if method == "POST" else {}
+                    body = self._body() if method in ("POST", "PUT", "PATCH") else {}
                     target = qs.get("target") or body.get("target")
-                    if method == "GET" and path == "/api/targets":
-                        return self._send(200, reg.listing())
-                    if method == "GET" and path == "/api/matrix":
-                        return self._send(200, reg.matrix())
+
                     if method == "GET" and path == "/api/me":
-                        return self._send(200, {"name": name or None, "display_name": name.title() if name else None,
-                                                "role": role, "can": abilities(role)})
+                        return self._send(200, {
+                            "type": principal["type"],
+                            "user_id": principal.get("user_id"),
+                            "name": principal["name"],
+                            "email": principal["email"],
+                            "display_name": _display_name_from_principal(principal),
+                            "roles": principal["roles"],
+                            "manual_roles": principal["manual_roles"],
+                            "group_roles": principal["group_roles"],
+                            "scopes": principal["scopes"],
+                            "csrf_token": principal["csrf_token"],
+                            "can": can,
+                        })
+
+                    if principal["type"] == "user" and not principal["roles"]:
+                        raise PolicyDenied("No access yet, ask an admin")
+
+                    # ---- Settings > Access (admin only) ----
+                    if path.startswith("/api/settings/access"):
+                        self._require_admin(principal)
+                        if method == "GET" and path == "/api/settings/access":
+                            return self._send(200, {
+                                "org": reg.db.get_organization(org_id),
+                                "users": reg.db.list_users(org_id),
+                                "group_mappings": reg.db.list_group_mappings(org_id),
+                                "service_tokens": reg.db.list_service_tokens(org_id),
+                            })
+                        if method == "PATCH" and path == "/api/settings/access":
+                            updated = reg.db.update_org_settings(
+                                org_id,
+                                requester_cannot_approve_own=bool(body.get("requester_cannot_approve_own", True)),
+                            )
+                            reg.db.record_audit_event(
+                                org_id=org_id, target="org", actor=principal["name"],
+                                action="update_org_settings", result="ok",
+                                detail={"requester_cannot_approve_own": updated["requester_cannot_approve_own"]},
+                            )
+                            return self._send(200, updated)
+                        if method == "POST" and path == "/api/settings/access/users":
+                            user = reg.db.create_or_update_user(
+                                org_id,
+                                str(body.get("email") or ""),
+                                display_name=body.get("display_name"),
+                                roles=body.get("roles"),
+                                assigned_by=principal["name"],
+                            )
+                            reg.db.record_audit_event(
+                                org_id=org_id, target="org", actor=principal["name"],
+                                action="upsert_user", event_target=user["email"], result="ok",
+                                detail={"roles": user["roles"]},
+                            )
+                            return self._send(200, user)
+                        m = re.fullmatch(r"/api/settings/access/users/([\w-]+)/roles", path)
+                        if method == "PUT" and m:
+                            user = reg.db.set_user_roles(
+                                org_id, m.group(1), list(body.get("roles") or []), assigned_by=principal["name"]
+                            )
+                            reg.db.record_audit_event(
+                                org_id=org_id, target="org", actor=principal["name"],
+                                action="set_user_roles", event_target=user["email"], result="ok",
+                                detail={"roles": user["roles"]},
+                            )
+                            return self._send(200, user)
+                        if method == "POST" and path == "/api/settings/access/groups":
+                            grp = reg.db.add_group_mapping(
+                                org_id, str(body.get("idp_group") or ""), str(body.get("role") or ""),
+                                created_by=principal["name"],
+                            )
+                            reg.db.record_audit_event(
+                                org_id=org_id, target="org", actor=principal["name"],
+                                action="add_group_mapping", event_target=grp["idp_group"], result="ok",
+                                detail={"role": grp["role"]},
+                            )
+                            return self._send(200, grp)
+                        m = re.fullmatch(r"/api/settings/access/groups/([\w-]+)", path)
+                        if method == "DELETE" and m:
+                            reg.db.remove_group_mapping(org_id, m.group(1))
+                            return self._send(200, {"deleted": True})
+                        if method == "POST" and path == "/api/settings/access/tokens":
+                            rec, raw = reg.db.create_service_token(
+                                org_id, str(body.get("name") or ""), list(body.get("scopes") or []),
+                                created_by=principal["name"],
+                            )
+                            reg.db.record_audit_event(
+                                org_id=org_id, target="org", actor=principal["name"],
+                                action="create_service_token", event_target=rec["name"], result="ok",
+                                detail={"scopes": rec["scopes"]},
+                            )
+                            return self._send(200, {"token": raw, "record": rec})
+                        m = re.fullmatch(r"/api/settings/access/tokens/([\w-]+)/revoke", path)
+                        if method == "POST" and m:
+                            rec = reg.db.revoke_service_token(org_id, m.group(1))
+                            reg.db.record_audit_event(
+                                org_id=org_id, target="org", actor=principal["name"],
+                                action="revoke_service_token", event_target=rec["name"], result="ok",
+                            )
+                            return self._send(200, rec)
+                        return self._send(404, {"error": "not found"})
+
+                    # ---- Read routes ----
+                    if method == "GET" and path in (
+                        "/api/targets", "/api/matrix", "/api/status", "/api/overview",
+                        "/api/grants", "/api/capabilities", "/api/operations", "/api/approvals", "/api/audit",
+                    ):
+                        if not can["run_read"]:
+                            raise PolicyDenied("read access requires viewer, operator, approver, or admin role")
+                        if path == "/api/targets":
+                            return self._send(200, reg.listing())
+                        if path == "/api/matrix":
+                            return self._send(200, reg.matrix())
+                        api = reg.get(target)
+                        if path == "/api/status":
+                            return self._send(200, api.status())
+                        if path == "/api/overview":
+                            return self._send(200, api.overview())
+                        if path == "/api/grants":
+                            return self._send(200, api.grants())
+                        if path == "/api/capabilities":
+                            return self._send(200, api.capabilities())
+                        if path == "/api/operations":
+                            rows = api._operations(terminal=qs.get("terminal") == "1")
+                            if qs.get("status"):
+                                rows = [r for r in rows if r["status"] == qs["status"]]
+                            return self._send(200, rows[: int(qs.get("limit", 100))])
+                        if path == "/api/approvals":
+                            return self._send(200, api.approvals_view())
+                        if path == "/api/audit":
+                            return self._send(200, api.audit(int(qs.get("tail", 50))))
+
+                    # ---- Write / approval routes ----
                     api = reg.get(target)
-                    if method == "GET" and path == "/api/status":
-                        return self._send(200, api.status())
-                    if method == "GET" and path == "/api/overview":
-                        return self._send(200, api.overview())
-                    if method == "GET" and path == "/api/grants":
-                        return self._send(200, api.grants())
-                    if method == "GET" and path == "/api/capabilities":
-                        return self._send(200, api.capabilities())
-                    if method == "GET" and path == "/api/operations":
-                        rows = api._operations(terminal=qs.get("terminal") == "1")
-                        if qs.get("status"):
-                            rows = [r for r in rows if r["status"] == qs["status"]]
-                        return self._send(200, rows[: int(qs.get("limit", 100))])
-                    if method == "GET" and path == "/api/approvals":
-                        return self._send(200, api.approvals_view())
-                    if method == "GET" and path == "/api/audit":
-                        return self._send(200, api.audit(int(qs.get("tail", 50))))
                     if method == "POST" and path == "/api/pause":
                         paused = bool(body.get("paused"))
-                        if role == OPERATOR and not paused:
-                            return self._send(403, {"error": "only the owner can resume writes",
+                        if paused and not can["pause"]:
+                            return self._send(
+                                403, {"error": "operator, admin, or pause scope required", "code": "forbidden"}
+                            )
+                        if not paused and not can["resume"]:
+                            return self._send(403, {"error": "approver or admin role required to resume writes",
                                                     "code": "forbidden"})
-                        return self._send(200, api.pause(paused))
+                        return self._send(200, api.pause(paused, principal["name"]))
+
                     if method == "POST" and path == "/api/run":
-                        if (role == OWNER and body.get("apply")
-                                and api._tier_of(body.get("capability")) == "approval"):
-                            return self._send(403, {"error": "approval-tier changes are requested by an operator "
-                                                    "and approved by the owner (nobody approves their own request)",
-                                                    "code": "forbidden"})
-                        if name:
-                            body["requester"] = name          # identity comes from the key
-                        return self._send(200, api.run(body))
+                        return self._send(200, api.run(body, principal))
+
                     m = re.fullmatch(r"/api/approvals/([\w-]+)/approve", path)
                     if method == "POST" and m:
-                        if role == OPERATOR:
-                            return self._send(403, {"error": "only the owner can approve", "code": "forbidden"})
-                        if name:
-                            body["approver"] = name
-                            body["mfa"] = True                # holding the owner key stands in for MFA in this POC
-                        return self._send(200, api.approve(m.group(1), body, reveal_token=not keys))
+                        if not can["approve"]:
+                            return self._send(
+                                403, {"error": "approver role is required to approve", "code": "forbidden"}
+                            )
+                        return self._send(200, api.approve(m.group(1), principal))
+
                     m = re.fullmatch(r"/api/approvals/([\w-]+)/deny", path)
                     if method == "POST" and m:
-                        if role == OPERATOR:
-                            return self._send(403, {"error": "only the owner can deny", "code": "forbidden"})
-                        return self._send(200, api.deny(m.group(1), name or str(body.get("approver") or "ui.user")))
+                        if not can["approve"]:
+                            return self._send(403, {"error": "approver role is required to deny", "code": "forbidden"})
+                        return self._send(200, api.deny(m.group(1), principal))
+
                     m = re.fullmatch(r"/api/approvals/([\w-]+)/execute", path)
                     if method == "POST" and m:
-                        return self._send(200, api.execute(m.group(1), name or str(body.get("requester") or "ui.user")))
+                        return self._send(200, api.execute(m.group(1), principal))
+
                 return self._send(404, {"error": "not found"})
             except PolicyDenied as exc:
                 self._send(403, {"error": str(exc), "code": exc.code})
             except ACFError as exc:
                 self._send(400, {"error": str(exc), "code": getattr(exc, "code", "vendor_error")})
-            except Exception:                    # never leak internals to the browser
-                self.log_error("unexpected error", )
+            except Exception:
+                self.log_error("unexpected error")
                 self._send(500, {"error": "internal error; see the server console"})
 
         def do_OPTIONS(self):
@@ -585,39 +1140,43 @@ def make_handler(reg: Registry, keys: dict[str, str], names: dict[str, str]):
         def do_POST(self):
             self._dispatch("POST")
 
+        def do_PUT(self):
+            self._dispatch("PUT")
+
+        def do_PATCH(self):
+            self._dispatch("PATCH")
+
+        def do_DELETE(self):
+            self._dispatch("DELETE")
+
     return Handler
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="App Pilot Slack connector - local API for the UI")
+    ap = argparse.ArgumentParser(description="App Pilot Slack connector - local API")
     ap.add_argument("--target", default="slack-lab", help="target in targets.yaml (default slack-lab)")
     ap.add_argument("--config", default=str(ROOT / "targets.yaml"))
+    ap.add_argument("--host", default="127.0.0.1", help="loopback bind host (default 127.0.0.1)")
     ap.add_argument("--port", type=int, default=8000)
     args = ap.parse_args()
 
+    try:
+        bind_host = ensure_localhost(args.host)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
     load_dotenv(ROOT / ".env")
     reg = Registry(Path(args.config), args.target)
-    reg.bridge = SlackBridge(reg, LOCK, role_names()[OWNER])
+    reg.db.migrate_legacy_open_approvals(reg.state_dir, list(reg.targets.keys()), org_id=reg.org_id)
+    reg.bridge = SlackBridge(reg, LOCK)
     api = reg.get(args.target)
     reg.bridge.start()
-    owner_key = os.environ.get("ACF_OWNER_KEY") or os.environ.get("ACF_APPROVER_KEY")
-    op_key = os.environ.get("ACF_OPERATOR_KEY")
-    names = role_names()
-    if bool(owner_key) != bool(op_key):
-        print("error: set BOTH ACF_OWNER_KEY and ACF_OPERATOR_KEY, or neither", file=sys.stderr)
-        return 2
-    if owner_key and owner_key == op_key:
-        print("error: the owner and operator keys must be different", file=sys.stderr)
-        return 2
-    if names[OWNER] == names[OPERATOR]:
-        print("error: the owner and operator must have different names", file=sys.stderr)
-        return 2
-    keys = {OWNER: owner_key, OPERATOR: op_key} if owner_key and op_key else {}
-    httpd = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(reg, keys, names))
+
+    httpd = ThreadingHTTPServer((bind_host, args.port), make_handler(reg))
     mode = "simulated" if api.session.connector.settings.get("simulated") else "LIVE Slack"
-    who = f"{names[OWNER]}(owner)+{names[OPERATOR]}(operator)" if keys else "NOT SET (open, dev only)"
-    print(f"Slack connector API on http://127.0.0.1:{args.port}  target={args.target} ({mode})  users={who}")
-    print(f"config file: {Path(args.config).resolve()}  (edits are picked up automatically)  pid={os.getpid()}")
+    print(f"Slack connector API on http://{bind_host}:{args.port}  target={args.target} ({mode})")
+    print(f"config file: {Path(args.config).resolve()}  db={reg.db.path}  pid={os.getpid()}")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

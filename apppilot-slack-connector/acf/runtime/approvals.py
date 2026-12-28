@@ -63,7 +63,7 @@ class ApprovalService:
                 for k, v in self._load().items()
                 if not v["used"] and now - v["created"] < self.ttl}
 
-    def approve(self, request_id: str, approver: str, mfa: bool) -> str | None:
+    def approve(self, request_id: str, approver: str, mfa: bool, *, allow_self: bool = False) -> str | None:
         """Returns a token once enough approvers have approved, else None."""
         with self._lock:
             data = self._load()
@@ -74,7 +74,7 @@ class ApprovalService:
                 raise PolicyDenied("approval request expired")
             if not mfa:
                 raise PolicyDenied("approver must have completed MFA")
-            if approver.lower() == req["requester"].lower():
+            if not allow_self and approver.lower() == req["requester"].lower():
                 raise PolicyDenied("requester cannot approve their own change")
             if approver.lower() in (a.lower() for a in req["approvers"]):
                 raise PolicyDenied("this approver already approved")

@@ -59,7 +59,7 @@ class Demo:
     def write(self, cap: str, inputs: dict, expect="applied"):
         return self.show(self.s.run(cap, inputs, apply=True), expect)
 
-    def approved(self, cap: str, inputs: dict, approver: str = "anil"):
+    def approved(self, cap: str, inputs: dict, approver: str):
         pending = self.show(self.s.run(cap, inputs, apply=True), "needs_approval")
         if pending.status != "needs_approval":
             return pending
@@ -94,7 +94,7 @@ def jira() -> int:
     d.say("Ticket POC-2: leaver Li Wei (already deactivated)")
     d.read("list_account_groups", {"account": "acc-li"}, lambda g: f"{g['name']} managed={g['managed']}")
     d.write("add_to_group", {"account": "acc-li", "group": "finance-jira"}, "denied")
-    d.approved("remove_from_group", {"account": "acc-li", "group": "apppilot-managed"})
+    d.approved("remove_from_group", {"account": "acc-li", "group": "apppilot-managed"}, "lab-reviewer")
     d.say("Change feed: Jira audit log since the last poll")
     res = d.s.sources.poll("audit_events", reset=True)
     for e in res["data"]:
@@ -109,7 +109,7 @@ def confluence() -> int:
     d.read("list_account_space_access", {"account": "acc-li"}, show)
     d.say("Remove her from the managed groups (each needs approval)")
     for group in ("finance-wiki", "apppilot-managed"):
-        d.approved("remove_from_group", {"account": "acc-li", "group": group})
+        d.approved("remove_from_group", {"account": "acc-li", "group": group}, "lab-reviewer")
     d.say("Re-check: what is left is outside App Pilot's scope - hand to a human")
     d.read("list_account_space_access", {"account": "acc-li"}, show)
     d.say("Access request: add Tom to finance-wiki; space permissions show what that grants")
@@ -134,8 +134,8 @@ def servicenow() -> int:
     d.write("add_work_note", {"number": "RITM0010001", "text": "App Pilot added tom.ng to Finance Approvers."})
     d.say("RITM0010002: leaver Li Wei (inactive, duplicate membership rows)")
     d.read("list_account_groups", {"account": "li.wei"}, lambda g: f"{g['name']} managed={g['managed']}")
-    d.approved("remove_from_group", {"account": "li.wei", "group": "Finance Approvers"})
-    d.approved("remove_from_group", {"account": "li.wei", "group": "AppPilot-Managed"})
+    d.approved("remove_from_group", {"account": "li.wei", "group": "Finance Approvers"}, "lab-reviewer")
+    d.approved("remove_from_group", {"account": "li.wei", "group": "AppPilot-Managed"}, "lab-reviewer")
     d.write("add_work_note", {"number": "RITM0010002", "text": "Removed li.wei from managed groups."})
     d.say("Guardrails")
     d.write("add_to_group", {"account": "priya.shah", "group": "Service Desk"}, "denied")
@@ -152,12 +152,12 @@ def intune() -> int:
            lambda x: f"{x['name']} {x['os']} last seen {x['last_seen']}")
     d.write("sync_device", {"device_id": "5d6f0a3e-1111-4a2b-9c3d-000000000002"})
     d.say("Lost iPhone: lock it (approval)")
-    d.approved("remote_lock_device", {"device_id": "5d6f0a3e-1111-4a2b-9c3d-000000000002"})
+    d.approved("remote_lock_device", {"device_id": "5d6f0a3e-1111-4a2b-9c3d-000000000002"}, "lab-reviewer")
     d.say("Leaver Li Wei: find and retire her devices (approval, tracked job)")
     devices = d.read("list_user_devices", {"user": "li.wei@acme.example"}, lambda x: f"{x['name']} {x['os']}")
     mac = next(x for x in devices if x["name"] == "POC-MBP-LI")
     raw_id = mac["id"].rsplit(":", 1)[-1]
-    started = d.approved("retire_device", {"device_id": raw_id})
+    started = d.approved("retire_device", {"device_id": raw_id}, "lab-reviewer")
     if started.status == "running":
         for _ in range(3):
             res = d.show(d.s.executor.poll(started.extra["job_id"]), ("running", "applied"))
@@ -180,8 +180,8 @@ def slack() -> int:
     d.say("Leaver Li Wei: groups, then deactivate (approval)")
     d.s.sources.poll("account_changes", reset=True)          # change feed starts watching from now
     d.read("list_account_groups", {"account": "li.wei@acme.example"}, lambda g: f"@{g['name']} managed={g['managed']}")
-    d.approved("remove_from_group", {"account": "li.wei@acme.example", "group": "finance-team"})
-    d.approved("deactivate_account", {"account": "li.wei@acme.example"})
+    d.approved("remove_from_group", {"account": "li.wei@acme.example", "group": "finance-team"}, "lab-reviewer")
+    d.approved("deactivate_account", {"account": "li.wei@acme.example"}, "lab-reviewer")
     d.say("Change feed picks up the deactivation")
     for e in d.s.sources.poll("account_changes")["data"]:
         print(f"        - {e['action']} {e['target']}")

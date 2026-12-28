@@ -346,6 +346,10 @@ class SlackConnector(Connector):
     def plan_reactivate_account(self, account: str) -> Plan:
         return self._activation_plan("reactivate_account", account, True)
 
+    def precheck_reactivate_account(self, plan: Plan) -> list[str]:
+        return ["account is a workspace admin or owner; reactivate it outside App Pilot"] \
+            if plan.data["privileged"] else []
+
     def apply_reactivate_account(self, plan: Plan) -> dict[str, Any]:
         self._set_active(plan.data["user"], True)
         return {}

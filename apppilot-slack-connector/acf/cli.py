@@ -14,7 +14,6 @@
   acf jobs <target> / acf poll <target> <job_id>           async vendor jobs
   acf source <target> <name> [--reset]                     pull an event feed since its cursor
   acf golden <folder> --target T [--update]                mapping golden files
-  acf agent --targets a,b [--queue-url URL --agent-id ID] [--once]   outbound-only agent
 """
 from __future__ import annotations
 
@@ -24,7 +23,7 @@ import json
 import sys
 
 from .config import open_target
-from .errors import ACFError
+from .errors import ACFError, PolicyDenied
 from .manifest import load_manifest
 from .scaffold import scaffold
 from .testing.conformance import static_checks
@@ -93,12 +92,6 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("folder")
     p.add_argument("--target", required=True)
     p.add_argument("--update", action="store_true")
-    p = sub.add_parser("agent")
-    p.add_argument("--targets", required=True, help="comma-separated targets this agent serves")
-    p.add_argument("--queue-url", default=None)
-    p.add_argument("--agent-id", default="agent-1")
-    p.add_argument("--queue-token-secret", default="APPPILOT_AGENT_TOKEN")
-    p.add_argument("--once", action="store_true")
     p = sub.add_parser("audit")
     p.add_argument("target")
     p.add_argument("--verify", action="store_true")
@@ -144,33 +137,38 @@ def main(argv: list[str] | None = None) -> int:
                 print("\n".join(bad) or "all connectors match registry.lock.json")
                 return 1 if bad else 0
             return 0
-        if args.cmd == "agent":
-            from .agent import Agent, HttpJobQueue
-            from .runtime.secrets import EnvSecrets
-            from .transport.auth import BearerToken
-            if not args.queue_url:
-                raise ACFError("--queue-url is required (the App Pilot agent endpoint, https)")
-            token = EnvSecrets().get(args.queue_token_secret)
-            agent = Agent(args.config, HttpJobQueue(args.queue_url, args.agent_id, BearerToken(token)),
-                          {t.strip() for t in args.targets.split(",") if t.strip()})
-            if args.once:
-                print("ran a job" if agent.run_once() else "no job waiting")
-            else:  # pragma: no cover
-                agent.run_forever()
-            return 0
 
         session = open_target(args.config, args.target)
+        is_simulated = bool(session.connector.settings.get("simulated"))
         if args.cmd == "check":
             _print(session.connector.check_connection())
         elif args.cmd == "run":
+            spec = session.connector.manifest.capabilities.get(args.capability)
+            if args.apply and not is_simulated and (spec is None or spec.kind == "write"):
+                raise PolicyDenied(
+                    "CLI write actions on real targets are blocked without an authenticated user; "
+                    "sign in to the web app to run writes via the API (reads and dry runs remain allowed)"
+                )
+            if args.token and not is_simulated:
+                raise PolicyDenied(
+                    "CLI --token execution is allowed only on simulated lab targets; "
+                    "real targets must execute through apppilot.sqlite via the API"
+                )
             who = args.who or getpass.getuser()
             res = session.executor.run(args.capability, _inputs(args.input), requester=who,
                                        apply=args.apply, approval_token=args.token, limit=args.limit)
             _print(res.to_dict())
             return 0 if res.status in ("ok", "noop", "dry_run", "needs_approval", "applied") else 2
         elif args.cmd == "approvals":
+            if not is_simulated:
+                raise PolicyDenied("real target approvals live in apppilot.sqlite; use the API/UI instead of CLI")
             _print(session.approvals.pending())
         elif args.cmd == "approve":
+            if not is_simulated:
+                raise PolicyDenied(
+                    "CLI approval with a typed name is allowed only on simulated lab targets; "
+                    "real targets require an authenticated DB user with the approver role"
+                )
             token = session.approvals.approve(args.request_id, args.who, mfa=args.mfa)
             session.audit.write("approved", connector=session.connector.manifest.id,
                                 request_id=args.request_id, approver=args.who)

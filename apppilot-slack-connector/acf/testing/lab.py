@@ -41,7 +41,7 @@ class LabSession:
             requester: str = "bhuvan"):
         return self.executor.run(capability, inputs or {}, requester=requester, apply=apply)
 
-    def approve_and_run(self, capability: str, inputs: dict[str, Any], approver: str = "anil"):
+    def approve_and_run(self, capability: str, inputs: dict[str, Any], approver: str):
         pending = self.run(capability, inputs)
         if pending.status != "needs_approval":
             raise AssertionError(f"expected needs_approval, got {pending.status}: {pending.message}")

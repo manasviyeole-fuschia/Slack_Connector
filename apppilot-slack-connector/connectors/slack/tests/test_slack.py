@@ -67,7 +67,7 @@ def test_group_writes_are_read_modify_write(tmp_path):
     assert added.status == "applied", added.message
     assert s.sim._group("SFIN")["users"] == ["UPRIYA", "ULI", "UTOM"]      # others kept
     assert s.run("add_to_group", {"account": "UTOM", "group": "finance-team"}).status == "noop"
-    removed = s.approve_and_run("remove_from_group", {"account": "UTOM", "group": "finance-team"})
+    removed = s.approve_and_run("remove_from_group", {"account": "UTOM", "group": "finance-team"}, "test-approver")
     assert removed.status == "applied" and s.sim._group("SFIN")["users"] == ["UPRIYA", "ULI"]
 
 
@@ -106,21 +106,27 @@ def test_last_member_cannot_be_removed(tmp_path):
 def test_leaver_deactivation_and_reactivation(tmp_path):
     s = lab(tmp_path)
     assert s.run("deactivate_account", {"account": "li.wei@acme.example"}).status == "needs_approval"
-    done = s.approve_and_run("deactivate_account", {"account": "li.wei@acme.example"})
+    done = s.approve_and_run("deactivate_account", {"account": "li.wei@acme.example"}, "test-approver")
     assert done.status == "applied" and s.sim._user("ULI")["deleted"] is True
     assert s.run("deactivate_account", {"account": "ULI"}).status == "noop"
-    back = s.approve_and_run("reactivate_account", {"account": "ULI"})
+    back = s.approve_and_run("reactivate_account", {"account": "ULI"}, "test-approver")
     assert back.status == "applied" and s.sim._user("ULI")["deleted"] is False
     admin = s.run("deactivate_account", {"account": "it.admin@acme.example"})
     assert admin.status == "denied" and "admin or owner" in admin.message
+    s.sim._user("UADMIN")["deleted"] = True
+    try:
+        admin_reactivate = s.run("reactivate_account", {"account": "it.admin@acme.example"})
+        assert admin_reactivate.status == "denied" and "admin or owner" in admin_reactivate.message
+    finally:
+        s.sim._user("UADMIN")["deleted"] = False
     assert s.run("deactivate_account", {"account": "dev@partner.example"}).status == "denied"
-    guest = s.approve_and_run("deactivate_account", {"account": "casey@acme.example"})   # contractor on our domain
+    guest = s.approve_and_run("deactivate_account", {"account": "casey@acme.example"}, "test-approver")
     assert guest.status == "applied"
 
 
 def test_scim_without_admin_scope(tmp_path):
     s = lab(tmp_path, sim={"missing_scopes": ["admin"]})
-    res = s.approve_and_run("deactivate_account", {"account": "ULI"})
+    res = s.approve_and_run("deactivate_account", {"account": "ULI"}, "test-approver")
     assert res.status == "failed" and res.extra["error_code"] == "permission_denied"
     assert s.sim._user("ULI")["deleted"] is False
 
@@ -128,7 +134,7 @@ def test_scim_without_admin_scope(tmp_path):
 def test_account_change_feed(tmp_path):
     s = lab(tmp_path)
     assert s.sources.poll("account_changes", reset=True)["data"] == []
-    s.approve_and_run("deactivate_account", {"account": "ULI"})
+    s.approve_and_run("deactivate_account", {"account": "ULI"}, "test-approver")
     events = s.sources.poll("account_changes")["data"]
     assert [e["action"] for e in events] == ["account_deactivated"] and events[0]["target"].endswith("ULI")
 
